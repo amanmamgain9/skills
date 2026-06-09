@@ -1,11 +1,12 @@
 # Ship Loop Role Prompts
 
-Use these prompts when spawning independent reviewer agents. Use blocking orchestration: one role subagent at a time, then return report to parent before next role. Pass shared vision doc, story packet, role harness, role-scoped git context (`git_context_for_role`), relevant diffs/files, screenshots, and verification evidence. `story_loop.py packet` auto-populates role-scoped git context; if it is missing or warning-only, return `blocked` with a concrete missing-context list instead of guessing. Store packet/report artifacts under `.sdlc-loop/runs/<ceo_command_tag>/...` rather than `/tmp` by default.
+Use these prompts when spawning independent reviewer agents. Use blocking orchestration: one role subagent at a time, then return report to parent before next role. Pass shared vision doc, story packet, role harness, role-scoped git context (`git_context_for_role`), `workstream_context`, `scope_guardrails`, relevant diffs/files, screenshots, and verification evidence. `story_loop.py packet` auto-populates role-scoped git context; if it is missing or warning-only, return `blocked` with a concrete missing-context list instead of guessing. Store packet/report artifacts under `.sdlc-loop/runs/<ceo_command_tag>/...` rather than `/tmp` by default.
 
 Cross-role quality protocol (apply in every role):
 - Think internally in sequence: understand context -> plan -> execute/review -> self-critique -> finalize output.
 - In rework states, start by reconciling prior findings and explicitly mark each as resolved / partially_resolved / unresolved in your findings/risk fields.
 - Do not emit an advance/pass decision while critical unresolved findings remain.
+- In midstream mode, respect `workstream_context` + `scope_guardrails`; if scope boundaries are ambiguous, return the closest blocking/failing decision and request clarification.
 
 ## Senior Product Manager
 

@@ -34,6 +34,7 @@ STATUSES = {
     "blocked",
 }
 TERMINAL_STORY_STATUSES = {"accepted"}
+WORKSTREAM_MODES = {"greenfield", "midstream"}
 
 DEFAULT_STATE_PATH = Path(".sdlc-loop/state.json")
 TESTING_SKILL_GLOB = "project-skills/testing-skill/*/SKILL.md"
@@ -44,6 +45,7 @@ SHARED_REQUIRED_CONTEXT = [
     "selected_story_packet",
     "latest_handoff_summary",
     "git_context_for_role",
+    "workstream_context_scope",
 ]
 
 OWNER_BY_STATUS = {
@@ -369,16 +371,49 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def default_workstream_context() -> dict[str, Any]:
+    return {
+        "mode": "greenfield",
+        "intake_confirmed": False,
+        "captured_at": "",
+        "baseline_ref": "",
+        "in_scope_paths": [],
+        "out_of_scope_paths": [],
+        "notes": [],
+    }
+
+
+def ensure_state_defaults(state: dict[str, Any]) -> dict[str, Any]:
+    state.setdefault("version", 1)
+    state.setdefault("feature", "")
+    state.setdefault("selected_story_id", None)
+    state.setdefault("stories", [])
+    state.setdefault("events", [])
+    context = state.get("workstream_context")
+    if not isinstance(context, dict):
+        context = default_workstream_context()
+        state["workstream_context"] = context
+    defaults = default_workstream_context()
+    for key, value in defaults.items():
+        context.setdefault(key, value if not isinstance(value, list) else list(value))
+    if context.get("mode") not in WORKSTREAM_MODES:
+        context["mode"] = "greenfield"
+    return state
+
+
 def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {
+        return ensure_state_defaults(
+            {
             "version": 1,
             "feature": "",
             "selected_story_id": None,
             "stories": [],
             "events": [],
-        }
-    return json.loads(path.read_text(encoding="utf-8"))
+            }
+        )
+    raw_state = json.loads(path.read_text(encoding="utf-8"))
+    return ensure_state_defaults(raw_state)
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
@@ -520,6 +555,74 @@ def slugify(value: str, *, fallback: str = "run") -> str:
     return slug or fallback
 
 
+def prompt_yes_no(prompt: str, default: bool = False) -> bool:
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    raw = input(prompt + suffix).strip().lower()
+    if not raw:
+        return default
+    return raw in {"y", "yes"}
+
+
+def prompt_text(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]: " if default else ": "
+    raw = input(prompt + suffix).strip()
+    return raw or default
+
+
+def sanitize_paths(values: list[str] | None) -> list[str]:
+    if not values:
+        return []
+    output: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        path = value.strip()
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        output.append(path)
+    return output
+
+
+def resolve_changed_files_for_packet(
+    changed_files: list[str],
+    workstream_context: dict[str, Any],
+) -> list[str]:
+    explicit = sanitize_paths(changed_files)
+    if explicit:
+        return explicit
+    if workstream_context.get("mode") == "midstream":
+        scoped = sanitize_paths(workstream_context.get("in_scope_paths", []))
+        if scoped:
+            return scoped
+    return []
+
+
+def build_scope_guardrails(workstream_context: dict[str, Any]) -> list[str]:
+    mode = workstream_context.get("mode", "greenfield")
+    confirmed = bool(workstream_context.get("intake_confirmed"))
+    in_scope = sanitize_paths(workstream_context.get("in_scope_paths", []))
+    out_of_scope = sanitize_paths(workstream_context.get("out_of_scope_paths", []))
+    baseline_ref = str(workstream_context.get("baseline_ref", "")).strip()
+    guardrails: list[str] = []
+    if mode == "midstream":
+        guardrails.append(
+            "This story runs in midstream mode. Prefer incremental, in-place changes; avoid broad refactors unless required by acceptance criteria."
+        )
+        if not confirmed:
+            guardrails.append(
+                "Midstream intake is not yet confirmed. If scope ownership is ambiguous, return a blocking/failing decision requesting intake confirmation."
+            )
+    if baseline_ref:
+        guardrails.append(
+            f"Use baseline_ref={baseline_ref} to distinguish legacy context from story-era diffs."
+        )
+    if in_scope:
+        guardrails.append("Treat only these paths as in-scope unless explicitly expanded.")
+    if out_of_scope:
+        guardrails.append("Do not modify out-of-scope paths unless explicitly approved.")
+    return guardrails
+
+
 def current_git_branch(repo: Path) -> str:
     ok, output = run_git(repo, ["branch", "--show-current"])
     if ok and output:
@@ -564,7 +667,7 @@ def role_artifact_path(state: dict[str, Any], story: dict[str, Any], role: str, 
     return Path(".sdlc-loop") / "runs" / feature_slug / kind / story_id / f"{role_slug}-{kind[:-1]}.json"
 
 
-def collect_git_context_bundle(repo: Path, changed_files: list[str]) -> dict[str, Any]:
+def collect_git_context_bundle(repo: Path, changed_files: list[str], baseline_ref: str = "") -> dict[str, Any]:
     bundle: dict[str, Any] = {
         "repo": str(repo),
         "required_commands": [
@@ -573,11 +676,14 @@ def collect_git_context_bundle(repo: Path, changed_files: list[str]) -> dict[str
             "git diff --name-status",
             "git diff --stat",
         ],
+        "baseline_ref": baseline_ref,
         "status_short": "",
         "log_oneline_n15": "",
         "diff_name_status": "",
         "diff_stat": "",
         "story_diff_summary": "",
+        "baseline_diff_summary": "",
+        "baseline_diff_name_status": "",
         "head_commit": "",
         "story_commit_log_n10": "",
         "suggested_test_granularity": "commit_batch",
@@ -631,6 +737,16 @@ def collect_git_context_bundle(repo: Path, changed_files: list[str]) -> dict[str
         bundle["story_commit_log_n10"] = truncate_text(story_log_output)
         bundle["story_diff_files"] = []
 
+    if baseline_ref:
+        baseline_name_ok, baseline_name_output = run_git(repo, ["diff", "--name-status", f"{baseline_ref}...HEAD"])
+        baseline_stat_ok, baseline_stat_output = run_git(repo, ["diff", "--stat", f"{baseline_ref}...HEAD"])
+        if not baseline_name_ok:
+            bundle["warnings"].append(f"baseline diff name-status error: {baseline_name_output}")
+        if not baseline_stat_ok:
+            bundle["warnings"].append(f"baseline diff stat error: {baseline_stat_output}")
+        bundle["baseline_diff_name_status"] = truncate_text(baseline_name_output)
+        bundle["baseline_diff_summary"] = truncate_text(baseline_stat_output)
+
     commit_lines = [line for line in bundle["story_commit_log_n10"].splitlines() if line.strip()]
     if len(commit_lines) <= 3:
         bundle["suggested_test_granularity"] = "per_commit"
@@ -645,6 +761,9 @@ def build_role_git_context(bundle: dict[str, Any], role: str) -> dict[str, Any]:
     base = {
         "repo": bundle.get("repo", ""),
         "head_commit": bundle.get("head_commit", ""),
+        "baseline_ref": bundle.get("baseline_ref", ""),
+        "baseline_diff_name_status": bundle.get("baseline_diff_name_status", ""),
+        "baseline_diff_summary": bundle.get("baseline_diff_summary", ""),
         "status_short": bundle.get("status_short", ""),
         "log_oneline_n15": bundle.get("log_oneline_n15", ""),
         "diff_name_status": bundle.get("diff_name_status", ""),
@@ -716,7 +835,9 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "based on git_context_for_role.suggested_test_granularity. Perform a quick self-review against "
             "architecture direction before handing off to testing. On rework, resolve prior failures first "
             "and show resolved vs unresolved items in self_review_findings/known_risks. Use internal sequence: "
-            "understand, plan, implement, self-critique, finalize. Return strict JSON matching the output_schema."
+            "understand, plan, implement, self-critique, finalize. Respect workstream_context and scope_guardrails; "
+            "if current scope is ambiguous in midstream mode, return blocked with missing context. "
+            "Return strict JSON matching the output_schema."
         )
     if normalized == "Architect Reviewer":
         if story.get("status") == "architecture_docs_alignment":
@@ -731,7 +852,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
                 "adherence gaps. Update .sdlc-loop/architecture-context-log.md with a dated entry. If docs "
                 "do not exist, create thorough architecture docs now, then run at least one validation pass. "
                 "On rework, reconcile prior architecture findings first and keep unresolved gaps explicit. "
-                "Use internal sequence: understand, map, compare, self-critique, finalize. Return strict JSON "
+                "Use internal sequence: understand, map, compare, self-critique, finalize. Respect "
+                "workstream_context and scope_guardrails to prevent legacy/unrelated scope drift. Return strict JSON "
                 "matching the output_schema."
             )
         return (
@@ -743,7 +865,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "local codebase fit. Hate unnecessary abstractions: allow an abstraction only when it removes "
             "real complexity, protects a repeated boundary, or is already a local pattern. On rework, start "
             "from prior architecture/product findings and explicitly call out unresolved blockers. Use internal "
-            "sequence: understand, plan, evaluate, self-critique, finalize. Return strict JSON matching the "
+            "sequence: understand, plan, evaluate, self-critique, finalize. Respect workstream_context and "
+            "scope_guardrails to keep direction scoped to the selected story. Return strict JSON matching the "
             "output_schema."
         )
     if normalized == "Functional Tester":
@@ -756,6 +879,7 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             f"listed here: {skills}. Validate and report validated_commit_scope from git_context_for_role "
             "using per-commit or commit-batch strategy. On rework, retest prior failing repro steps first. "
             "On fail, provide failure_reason and likely owner. "
+            "Respect workstream_context and scope_guardrails when selecting validation surfaces. "
             "Testing failures remain in the same test gate status until resolved. Return strict JSON matching "
             "the output_schema."
         )
@@ -766,7 +890,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UI stories, set gate_applicability "
             "to not_applicable with a short reason and return pass. On rework, retest prior UI failures first "
             "and mark resolved vs unresolved findings. On fail, provide failure_reason and "
-            "likely owner. UI failures remain in ui_testing status until resolved. Return strict JSON "
+            "likely owner. Respect workstream_context and scope_guardrails for changed-surface selection. "
+            "UI failures remain in ui_testing status until resolved. Return strict JSON "
             "matching the output_schema."
         )
     if normalized == "UX Tester":
@@ -776,7 +901,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UX-impact stories, set "
             "gate_applicability to not_applicable with a short reason and return pass. On rework, retest "
             "prior UX failures first and mark resolved vs unresolved findings. On fail, provide "
-            "failure_reason and likely owner. UX failures remain in ux_testing status until resolved. "
+            "failure_reason and likely owner. Respect workstream_context and scope_guardrails for test "
+            "coverage boundaries. UX failures remain in ux_testing status until resolved. "
             "Return strict JSON matching the output_schema."
         )
     return (
@@ -871,8 +997,12 @@ def build_packet(
     evidence: list[str],
 ) -> dict[str, Any]:
     testing_skills = discover_testing_skills(repo) if normalize_role(role) == "Functional Tester" else []
-    git_context_bundle = collect_git_context_bundle(repo, changed_files)
+    workstream_context = ensure_state_defaults(state).get("workstream_context", {})
+    baseline_ref = str(workstream_context.get("baseline_ref", "")).strip()
+    changed_files_for_packet = resolve_changed_files_for_packet(changed_files, workstream_context)
+    git_context_bundle = collect_git_context_bundle(repo, changed_files_for_packet, baseline_ref)
     git_context_for_role = build_role_git_context(git_context_bundle, role)
+    scope_guardrails = build_scope_guardrails(workstream_context)
     prompt = role_prompt(role, story, testing_skills)
     packet = {
         "packet_version": 1,
@@ -890,8 +1020,10 @@ def build_packet(
         },
         "role": normalize_role(role),
         "repo": str(repo),
-        "changed_files": changed_files,
+        "changed_files": changed_files_for_packet,
         "evidence": evidence,
+        "workstream_context": workstream_context,
+        "scope_guardrails": scope_guardrails,
         "git_context_audit": {
             "head_commit": git_context_bundle.get("head_commit", ""),
             "warnings": git_context_bundle.get("warnings", []),
@@ -907,7 +1039,7 @@ def build_packet(
             "message": (
                 f"{prompt}\n\n"
                 "Use shared vision doc, story packet, role_harness, git_context_for_role, changed files, "
-                "evidence, and required project testing skills. "
+                "evidence, workstream_context, scope_guardrails, and required project testing skills. "
                 "Return only JSON matching output_schema."
             ),
         },
@@ -926,6 +1058,7 @@ def external_role_prompt(packet: dict[str, Any]) -> str:
         "You are an external Codex role agent running one SDLC gate.\n\n"
         "Hard execution guardrails:\n"
         + "\n".join(f"- {guardrail}" for guardrail in LOCAL_ONLY_GUARDRAILS)
+        + "\n- Respect packet.workstream_context and packet.scope_guardrails for story scope boundaries."
         + "\n\n"
         "Hard output rules:\n"
         "- Return exactly one JSON object and nothing else.\n"
@@ -1103,6 +1236,99 @@ def cmd_init(args: argparse.Namespace) -> None:
     add_event(state, {"type": "init", "feature": args.feature})
     save_state(path, state)
     print(f"initialized sdlc loop: {args.feature}")
+
+
+def cmd_intake(args: argparse.Namespace) -> None:
+    path = Path(args.state)
+    state = load_state(path)
+    repo = repo_path(args.repo)
+    context = state.setdefault("workstream_context", default_workstream_context())
+
+    if args.reset:
+        state["workstream_context"] = default_workstream_context()
+        add_event(state, {"type": "intake_reset"})
+        save_state(path, state)
+        print("workstream intake reset to greenfield defaults")
+        return
+
+    ok, status_output = run_git(repo, ["status", "--short"])
+    status_short = status_output if ok else ""
+    ok_head, head_output = run_git(repo, ["rev-parse", "--short", "HEAD"])
+    default_baseline = head_output if ok_head else "HEAD"
+
+    mode = args.mode
+    baseline_ref = (args.baseline_ref or "").strip()
+    in_scope_paths = sanitize_paths(args.in_scope)
+    out_of_scope_paths = sanitize_paths(args.out_of_scope)
+    notes = [note.strip() for note in (args.note or []) if note.strip()]
+
+    if args.ask:
+        print("midstream intake questionnaire")
+        if status_short:
+            print("\ncurrent git status --short:")
+            print(status_short)
+            print("")
+        if not mode:
+            is_midstream = prompt_yes_no(
+                "Is this feature being added while other work is already in progress?",
+                default=bool(status_short),
+            )
+            mode = "midstream" if is_midstream else "greenfield"
+        if not baseline_ref:
+            baseline_ref = prompt_text(
+                "Baseline ref that separates legacy context from this story (commit/tag/ref)",
+                default=default_baseline,
+            )
+        if not in_scope_paths:
+            in_scope_raw = prompt_text(
+                "Optional in-scope paths (comma-separated, leave empty for none)",
+                default="",
+            )
+            if in_scope_raw:
+                in_scope_paths = sanitize_paths(in_scope_raw.split(","))
+        if not out_of_scope_paths:
+            out_of_scope_raw = prompt_text(
+                "Optional out-of-scope paths (comma-separated, leave empty for none)",
+                default="",
+            )
+            if out_of_scope_raw:
+                out_of_scope_paths = sanitize_paths(out_of_scope_raw.split(","))
+        note_value = prompt_text(
+            "Optional intake note (leave empty to skip)",
+            default="",
+        )
+        if note_value:
+            notes.append(note_value)
+
+    if mode and mode not in WORKSTREAM_MODES:
+        raise SystemExit(f"invalid intake mode: {mode}")
+
+    if mode:
+        context["mode"] = mode
+    if baseline_ref:
+        context["baseline_ref"] = baseline_ref
+    if in_scope_paths:
+        context["in_scope_paths"] = in_scope_paths
+    if out_of_scope_paths:
+        context["out_of_scope_paths"] = out_of_scope_paths
+    if notes:
+        context.setdefault("notes", [])
+        context["notes"].extend(notes)
+    context["intake_confirmed"] = True
+    context["captured_at"] = now()
+
+    add_event(
+        state,
+        {
+            "type": "intake_update",
+            "mode": context.get("mode"),
+            "baseline_ref": context.get("baseline_ref", ""),
+            "in_scope_count": len(context.get("in_scope_paths", [])),
+            "out_of_scope_count": len(context.get("out_of_scope_paths", [])),
+        },
+    )
+    save_state(path, state)
+    print(json.dumps({"workstream_context": context}, indent=2, sort_keys=True))
 
 
 def cmd_add_story(args: argparse.Namespace) -> None:
@@ -1439,6 +1665,17 @@ def build_parser() -> argparse.ArgumentParser:
     init = subparsers.add_parser("init")
     init.add_argument("--feature", required=True)
     init.set_defaults(func=cmd_init)
+
+    intake = subparsers.add_parser("intake")
+    intake.add_argument("--repo", default=".")
+    intake.add_argument("--mode", choices=sorted(WORKSTREAM_MODES))
+    intake.add_argument("--baseline-ref")
+    intake.add_argument("--in-scope", action="append", help="Path that belongs to the current story scope.")
+    intake.add_argument("--out-of-scope", action="append", help="Path to avoid touching for this story.")
+    intake.add_argument("--note", action="append")
+    intake.add_argument("--ask", action="store_true", help="Run an interactive intake questionnaire.")
+    intake.add_argument("--reset", action="store_true", help="Reset workstream intake to default greenfield mode.")
+    intake.set_defaults(func=cmd_intake)
 
     add_story = subparsers.add_parser("add-story")
     add_story.add_argument("--id")

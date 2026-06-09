@@ -60,6 +60,14 @@ python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py run-role \
   --advance
 ```
 
+Before normal gate execution on an existing/dirty project, run intake once:
+
+```bash
+python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py intake --repo . --ask
+```
+
+This captures whether the story is greenfield vs midstream, a baseline ref, and optional in-scope/out-of-scope paths so Architect/Developer/Tester prompts stay scoped.
+
 `run-role` does the following:
 
 1. Builds the current role packet with story, git context, evidence, role harness, output schema, and local-only guardrails.
@@ -807,6 +815,7 @@ Typical flow:
 
 ```bash
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py init --feature "Agent-first workspace"
+python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py intake --repo . --ask
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py add-story --title "Show requested workspace UI inside chat"
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py select --id story-001
 CEO_TAG="agent-first-workspace"
@@ -830,6 +839,7 @@ Default state is written to `.sdlc-loop/state.json` in the current repo. Do not 
 The script supports these orchestration commands:
 
 - `discover-testing-skills --repo . --json`: list every `project-skills/testing-skill/*/SKILL.md`.
+- `intake --repo . --ask`: run a one-time midstream intake questionnaire (mode, baseline ref, in-scope/out-of-scope paths) and store it in state for packet scoping.
 - `packet --id story-001 --owner "Functional Tester" --repo .`: emit a strict role packet with prompt, output schema, project testing skills, guardrails, and an external Codex request.
 - `run-role --id story-001 --repo . --advance`: build the role packet, run the next external Codex role with `--ask-for-approval never`, validate its JSON report, and advance state when valid.
 - `validate-report --owner "Functional Tester" --report ".sdlc-loop/runs/<ceo_command_tag>/reports/story-001/functional-tester-report.json"`: reject malformed role reports before advancing.
