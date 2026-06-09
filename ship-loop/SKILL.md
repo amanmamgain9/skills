@@ -31,7 +31,7 @@ Use `scripts/story_loop.py` to persist story status, discover project testing sk
 ## Required Principles
 
 - Treat CEO input as intentionally rough. Senior PM must refine it into concrete user-value slices before architecture or coding starts.
-- Senior PM requires a project vision doc as context. If one is missing, ask for it first before story shaping starts.
+- Senior PM requires a canonical project vision doc at `docs/product-vision.md`. `story_loop.py packet/run-role` enforces this path and fails fast if missing.
 - Senior PM writes in product language, not generic engineering language. Each story must include UX behavior requirements, not just functional output.
 - Product Leadership UX Reviewer must approve Senior PM story output before architecture starts.
 - Architect Reviewer runs two gates per story: `architecture_design` and `architecture_docs_alignment`.
@@ -60,14 +60,6 @@ python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py run-role \
   --advance
 ```
 
-Before normal gate execution on an existing/dirty project, run intake once:
-
-```bash
-python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py intake --repo . --ask
-```
-
-This captures whether the story is greenfield vs midstream, a baseline ref, and optional in-scope/out-of-scope paths so Architect/Developer/Tester prompts stay scoped.
-
 `run-role` does the following:
 
 1. Builds the current role packet with story, git context, evidence, role harness, output schema, and local-only guardrails.
@@ -81,6 +73,7 @@ This captures whether the story is greenfield vs midstream, a baseline ref, and 
 5. Writes packet/report artifacts under `.sdlc-loop/runs/<ceo_command_tag>/...` unless explicit paths are supplied.
 6. Validates the report against the role schema.
 7. Advances state only when `--advance` is provided and validation passes.
+8. Enforces canonical doc locations: requires `docs/product-vision.md` for all role packets, and enforces `docs/architecture/` paths for architect post-pass docs alignment reports.
 
 Every external role prompt includes these guardrails:
 
@@ -99,7 +92,7 @@ Manual native subagents are fallback only. Use them when `codex exec` is unavail
 When the user/CEO gives a vague requirement (no clean stories yet):
 
 1. Capture the raw requirement in plain language, including stated business pressure or urgency.
-2. Require a project vision doc. If it does not exist yet, ask for it first.
+2. Require the canonical project vision doc at `docs/product-vision.md`. If it does not exist yet, create it before role execution.
 3. Ask the Senior Product Manager role to run one end-to-end product gate: translate requirement + vision into backlog candidates with product-language UX behavior requirements, choose the first story/execution order, and finalize only the selected story scope + acceptance criteria for this cycle.
 4. Product Leadership UX Reviewer must approve the selected story before architecture starts.
 5. Continue the loop without re-asking CEO/user unless a hard blocker requires escalation.
@@ -143,8 +136,10 @@ Avoid `/tmp` for normal SDLC artifacts. Store run artifacts in-repo under a path
 
 Run tag convention:
 
-- derive `ceo_command_tag` from the command intent (usually `story_loop.py init --feature "..."`)
-- use a lowercase kebab-case slug for path stability
+- `story_loop.py init --feature "..."` now auto-creates:
+  - `requirement_id` (for this loop run)
+  - `ceo_command_tag` as `<feature-slug>-<requirement_id>`
+  - `run_root` under `.sdlc-loop/runs/<ceo_command_tag>/`
 
 Default run root:
 
@@ -156,10 +151,18 @@ Write these artifacts under the run root:
 - role reports: `reports/<story-id>/<role-or-gate>-report.json`
 - handoff notes/evidence indexes: `handoffs/<story-id>/...`
 - screenshots/log captures: `evidence/<story-id>/...`
+- progress docs auto-created at init (resume support):
+  - `progress/overview.md`
+  - `progress/current-gate.md`
+  - `progress/open-questions.md`
+  - `progress/session-notes.md`
+  - `progress/checkpoints.md`
+  - `progress/run-manifest.json`
 
 Explicit exceptions (do not relocate):
 
 - architecture docs stay in `docs/architecture/`
+- root `architecture.md` is not treated as architecture loop output; post-pass docs must live under `docs/architecture/`
 - architecture context log stays in `.sdlc-loop/architecture-context-log.md`
 - Senior PM context log stays in `.sdlc-loop/srpm-context-log.md`
 - Developer context log stays in `.sdlc-loop/developer-context-log.md`
@@ -176,7 +179,7 @@ Every role must receive enough context to make a real decision. Do not run a rol
 Global context required for all roles:
 
 - selected story packet
-- project vision doc (shared to every role)
+- canonical project vision doc at `docs/product-vision.md` (shared to every role)
 - current story status
 - latest handoff evidence
 - changed files (if implementation exists)
@@ -187,7 +190,7 @@ Global context required for all roles:
 
 At each role gate, pass only:
 
-- shared context: vision doc + selected story packet + current status + latest handoff
+- shared context: canonical vision doc (`docs/product-vision.md`) + selected story packet + current status + latest handoff
 - role-scoped git context (`git_context_for_role`, defined below)
 - role-specific required context from `role_harness`
 
@@ -222,6 +225,10 @@ When status indicates rework (`needs_product_revision`, `needs_dev_rework`, fail
 4. do not return a passing/advance decision while critical findings remain unresolved
 
 Role-specific output fields remain contract-driven, and each role must reflect this rework analysis in its required findings/risk fields.
+
+Escalation question rule:
+
+- if a role returns `ask_ceo` or `blocked`, it must include a non-empty `questions_for_user` array with concrete missing details/questions for the user
 
 ### Git Context Bundle (Required At Every Gate)
 
@@ -341,7 +348,7 @@ Architecture docs location:
 
 This is mandatory for each selected story:
 
-- pre-pass: identify entrypoints plus independent and important components, then issue high-level `ready_for_dev` instructions for Developer (including refactor intent when needed); do not modify `docs/architecture/*` in this pass
+- pre-pass: identify entrypoints plus independent and important components, assess whether the selected story is already implemented in current code/git context, then either issue high-level `ready_for_dev` instructions or return `story_already_implemented`; do not modify `docs/architecture/*` in this pass
 - post-pass: verify final code/commits and update architecture docs so they reflect current behavior and boundaries (documentation-only pass; do not change product code)
 - if architecture docs do not exist, create thorough docs before closing the post-pass
 
@@ -387,7 +394,7 @@ Pre-pass policy:
 
 Required context in:
 
-- raw CEO requirement and business intent, plus project vision doc (required; ask first if missing)
+- raw CEO requirement and business intent, plus canonical project vision doc at `docs/product-vision.md` (required)
 - dated Senior PM context register from `.sdlc-loop/srpm-context-log.md`
 - constraints and urgency
 - current backlog and previously accepted stories
@@ -402,6 +409,7 @@ Must output:
 - risks and open questions
 - dated context register update written to `.sdlc-loop/srpm-context-log.md`
 - decision: `ready_for_next` or `ask_ceo`
+- when decision is `ask_ceo`: non-empty `questions_for_user`
 
 Escalate only when:
 
@@ -415,7 +423,7 @@ Escalate only when:
 Required context in:
 
 - selected story packet produced by Senior Product Manager
-- project vision doc
+- canonical project vision doc at `docs/product-vision.md`
 - Senior PM acceptance criteria, non-goals, and risks
 - dated Senior PM context register from `.sdlc-loop/srpm-context-log.md`
 - business constraints and urgency
@@ -425,6 +433,7 @@ Must output:
 - product-leadership review findings (scope quality, prioritization quality, user-value coherence)
 - UX behavior quality findings (clarity, testability, and expected user outcome quality)
 - decision: `approved_for_architecture`, `needs_product_revision`, or `ask_ceo`
+- when decision is `ask_ceo`: non-empty `questions_for_user`
 
 Escalate only when:
 
@@ -438,7 +447,7 @@ Required context in:
 
 - selected story with acceptance criteria and non-goals
 - dated architecture register from `.sdlc-loop/architecture-context-log.md` (create if missing)
-- existing architecture docs under `docs/architecture/` (if missing, create in post-pass only)
+- existing architecture docs under `docs/architecture/` (if missing, create in post-pass only; do not use root `architecture.md` for loop output)
 - keyboard requirements and state/data requirements
 - repo context (relevant files/patterns)
 - known performance constraints
@@ -454,7 +463,8 @@ Must output:
 - performance considerations
 - architecture docs created/updated to latest code state (post-pass only)
 - adherence review: whether Developer implementation followed pre-pass architect intent
-- decision: `ready_for_dev`, `docs_aligned_with_code`, `needs_docs_iteration`, `needs_product_revision`, `needs_dev_rework`, or `blocked`
+- decision: `ready_for_dev`, `story_already_implemented`, `docs_aligned_with_code`, `needs_docs_iteration`, `needs_product_revision`, `needs_dev_rework`, or `blocked`
+- when decision is `blocked`: non-empty `questions_for_user`
 
 Escalate when:
 
@@ -482,6 +492,7 @@ Must output:
 - commit plan (`per_commit` or `commit_batch`) with checkpoint boundaries for testers
 - dated story-scoped developer context register update written to `.sdlc-loop/developer-context-log.md`
 - decision: `ready_for_testing`, `needs_product_revision`, or `blocked`
+- when decision is `blocked`: non-empty `questions_for_user`
 
 Escalate when:
 
@@ -506,6 +517,7 @@ Must output:
 - likely owner for each failure
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
+- `gate_applicability`: `applicable | not_applicable`
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -532,7 +544,7 @@ Must output:
 - design-system consistency findings
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
-- optional `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
+- `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -558,7 +570,7 @@ Must output:
 - expectation-alignment findings
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
-- optional `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
+- `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -672,8 +684,8 @@ This role hates too many abstractions. It should allow an abstraction only when 
 
 This role runs two architect gates per selected story:
 
-- pre-pass (`architecture_design`): define high-level technical direction before development (no edits to `docs/architecture/*`)
-- post-pass (`architecture_docs_alignment`): after all tester gates pass, reconcile architecture docs with final implemented code; documentation-only, no product code edits
+- pre-pass (`architecture_design`): define high-level technical direction before development and determine if the story is already implemented (`story_already_implemented`) using current code/git context (no edits to `docs/architecture/*`)
+- post-pass (`architecture_docs_alignment`): after tester gates pass (or immediately after pre-pass if Architect returned `story_already_implemented`), reconcile architecture docs with final implemented code; documentation-only, no product code edits
 
 These gates may be run by the same persona or different personas, as long as they use the same Architect Reviewer contract.
 
@@ -692,7 +704,7 @@ Must produce:
 - risks
 - adherence review of Developer changes against architect intent
 - docs touched/created
-- decision: `ready_for_dev`, `docs_aligned_with_code`, `needs_docs_iteration`, `needs_product_revision`, `needs_dev_rework`, or `blocked`
+- decision: `ready_for_dev`, `story_already_implemented`, `docs_aligned_with_code`, `needs_docs_iteration`, `needs_product_revision`, `needs_dev_rework`, or `blocked`
 
 ### Functional Tester
 
@@ -733,7 +745,7 @@ Owns usability quality and expectation fit:
 - recovery from mistakes
 - alignment with Senior PM UX expectations for the story
 
-Only when Functional, UI, and UX testers pass does the story move to Architect post-pass (`architecture_docs_alignment`).
+Story moves to Architect post-pass (`architecture_docs_alignment`) either after Functional/UI/UX testers pass, or directly from Architect pre-pass when decision is `story_already_implemented`.
 
 ## State Machine
 
@@ -768,6 +780,7 @@ This map is canonical for manual operation and mirrors `story_loop.py` `next_sta
   - `ask_ceo` -> `blocked`
 - `architecture_design` (Architect Reviewer pre-pass)
   - `ready_for_dev` -> `in_dev`
+  - `story_already_implemented` -> `architecture_docs_alignment`
   - `needs_product_revision` -> `needs_product_revision`
   - `blocked` -> `blocked`
 - `in_dev` or `needs_dev_rework` (Developer gate)
@@ -801,7 +814,7 @@ Rework return-path policy:
 - if routed to `needs_dev_rework`, flow must re-enter through Developer, then re-run testing gates (`testing -> ui_testing -> ux_testing`) before returning to `architecture_docs_alignment`
 - `blocked` is a hard stop until missing context/dependency is resolved; do not force-forward statuses while blocked
 
-Never mark a story accepted until all tester gates pass and Architect Reviewer completes post-pass documentation alignment with `docs_aligned_with_code`.
+Never mark a story accepted until Architect Reviewer completes post-pass documentation alignment with `docs_aligned_with_code`. In normal flow this follows tester gates; exception: Architect pre-pass may route directly to post-pass with `story_already_implemented`.
 
 ## SDLC Script
 
@@ -815,11 +828,9 @@ Typical flow:
 
 ```bash
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py init --feature "Agent-first workspace"
-python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py intake --repo . --ask
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py add-story --title "Show requested workspace UI inside chat"
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py select --id story-001
-CEO_TAG="agent-first-workspace"
-mkdir -p ".sdlc-loop/runs/$CEO_TAG/packets/story-001" ".sdlc-loop/runs/$CEO_TAG/reports/story-001"
+CEO_TAG="<ceo_command_tag printed by init>"
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py packet --id story-001 --owner "Senior Product Manager" --repo . --output ".sdlc-loop/runs/$CEO_TAG/packets/story-001/senior-product-manager-packet.json"
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py status --id story-001 --status product_ux_review --owner "Product Leadership UX Reviewer"
 python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py packet --id story-001 --owner "Product Leadership UX Reviewer" --repo . --output ".sdlc-loop/runs/$CEO_TAG/packets/story-001/product-leadership-ux-reviewer-packet.json"
@@ -838,8 +849,9 @@ Default state is written to `.sdlc-loop/state.json` in the current repo. Do not 
 
 The script supports these orchestration commands:
 
+- `init --feature "..."`: starts a new loop run, assigns `requirement_id` + `ceo_command_tag`, and auto-creates run workspace/progress docs under `.sdlc-loop/runs/<ceo_command_tag>/`.
+  Use these progress docs as the first resume source in later sessions instead of restarting story context from scratch.
 - `discover-testing-skills --repo . --json`: list every `project-skills/testing-skill/*/SKILL.md`.
-- `intake --repo . --ask`: run a one-time midstream intake questionnaire (mode, baseline ref, in-scope/out-of-scope paths) and store it in state for packet scoping.
 - `packet --id story-001 --owner "Functional Tester" --repo .`: emit a strict role packet with prompt, output schema, project testing skills, guardrails, and an external Codex request.
 - `run-role --id story-001 --repo . --advance`: build the role packet, run the next external Codex role with `--ask-for-approval never`, validate its JSON report, and advance state when valid.
 - `validate-report --owner "Functional Tester" --report ".sdlc-loop/runs/<ceo_command_tag>/reports/story-001/functional-tester-report.json"`: reject malformed role reports before advancing.

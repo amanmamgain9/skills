@@ -34,18 +34,18 @@ STATUSES = {
     "blocked",
 }
 TERMINAL_STORY_STATUSES = {"accepted"}
-WORKSTREAM_MODES = {"greenfield", "midstream"}
 
 DEFAULT_STATE_PATH = Path(".sdlc-loop/state.json")
 TESTING_SKILL_GLOB = "project-skills/testing-skill/*/SKILL.md"
 WRITE_CAPABLE_SANDBOXES = {"workspace-write", "danger-full-access"}
 PROTECTED_BRANCHES = {"main", "master", "production", "prod"}
+CANONICAL_VISION_DOC = Path("docs/product-vision.md")
+ARCHITECTURE_DOCS_DIR = Path("docs/architecture")
 SHARED_REQUIRED_CONTEXT = [
     "project_vision_doc",
     "selected_story_packet",
     "latest_handoff_summary",
     "git_context_for_role",
-    "workstream_context_scope",
 ]
 
 OWNER_BY_STATUS = {
@@ -149,6 +149,7 @@ REPORT_CONTRACTS: dict[str, dict[str, Any]] = {
         ],
         "decisions": [
             "ready_for_dev",
+            "story_already_implemented",
             "docs_aligned_with_code",
             "needs_docs_iteration",
             "needs_product_revision",
@@ -192,7 +193,7 @@ ARCHITECT_STATUS_CONTRACTS: dict[str, dict[str, Any]] = {
             "risks",
             "architecture_log_updates",
         ],
-        "decisions": ["ready_for_dev", "needs_product_revision", "blocked"],
+        "decisions": ["ready_for_dev", "story_already_implemented", "needs_product_revision", "blocked"],
     },
     "architecture_docs_alignment": {
         "required": [
@@ -277,6 +278,7 @@ ROLE_HARNESS: dict[str, dict[str, list[str]]] = {
         "must_deliver": [
             "entrypoint_map",
             "important_components_map",
+            "current_state_completion_assessment",
             "high_level_technical_direction_not_step_by_step",
             "abstraction_limits",
             "extension_points",
@@ -371,33 +373,17 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def default_workstream_context() -> dict[str, Any]:
-    return {
-        "mode": "greenfield",
-        "intake_confirmed": False,
-        "captured_at": "",
-        "baseline_ref": "",
-        "in_scope_paths": [],
-        "out_of_scope_paths": [],
-        "notes": [],
-    }
-
-
 def ensure_state_defaults(state: dict[str, Any]) -> dict[str, Any]:
     state.setdefault("version", 1)
     state.setdefault("feature", "")
+    state.setdefault("requirement_id", "")
+    state.setdefault("ceo_command_tag", "")
+    state.setdefault("run_root", "")
+    state.setdefault("progress_docs", [])
+    state.setdefault("loop_started_at", "")
     state.setdefault("selected_story_id", None)
     state.setdefault("stories", [])
     state.setdefault("events", [])
-    context = state.get("workstream_context")
-    if not isinstance(context, dict):
-        context = default_workstream_context()
-        state["workstream_context"] = context
-    defaults = default_workstream_context()
-    for key, value in defaults.items():
-        context.setdefault(key, value if not isinstance(value, list) else list(value))
-    if context.get("mode") not in WORKSTREAM_MODES:
-        context["mode"] = "greenfield"
     return state
 
 
@@ -405,11 +391,11 @@ def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
         return ensure_state_defaults(
             {
-            "version": 1,
-            "feature": "",
-            "selected_story_id": None,
-            "stories": [],
-            "events": [],
+                "version": 1,
+                "feature": "",
+                "selected_story_id": None,
+                "stories": [],
+                "events": [],
             }
         )
     raw_state = json.loads(path.read_text(encoding="utf-8"))
@@ -513,6 +499,17 @@ def warn_if_tmp_artifact(path_value: str, artifact_kind: str) -> None:
         )
 
 
+def ensure_canonical_vision_doc_exists(repo: Path) -> Path:
+    vision_path = repo / CANONICAL_VISION_DOC
+    if not vision_path.is_file():
+        raise SystemExit(
+            "missing required project vision doc at "
+            f"{CANONICAL_VISION_DOC.as_posix()}. "
+            "Create this file before running packet/run-role gates."
+        )
+    return vision_path
+
+
 def truncate_text(value: str, max_lines: int = 200, max_chars: int = 12000) -> str:
     text = value.strip()
     if not text:
@@ -555,18 +552,101 @@ def slugify(value: str, *, fallback: str = "run") -> str:
     return slug or fallback
 
 
-def prompt_yes_no(prompt: str, default: bool = False) -> bool:
-    suffix = " [Y/n]: " if default else " [y/N]: "
-    raw = input(prompt + suffix).strip().lower()
-    if not raw:
-        return default
-    return raw in {"y", "yes"}
+def run_tag_for_state(state: dict[str, Any]) -> str:
+    configured = str(state.get("ceo_command_tag", "")).strip()
+    if configured:
+        return configured
+    return slugify(state.get("feature", ""), fallback="sdlc-run")
 
 
-def prompt_text(prompt: str, default: str = "") -> str:
-    suffix = f" [{default}]: " if default else ": "
-    raw = input(prompt + suffix).strip()
-    return raw or default
+def write_text_if_missing(path: Path, content: str) -> None:
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def ensure_loop_tracking_artifacts(state_path: Path, state: dict[str, Any]) -> None:
+    if not str(state.get("loop_started_at", "")).strip():
+        state["loop_started_at"] = now()
+    if not str(state.get("requirement_id", "")).strip():
+        state["requirement_id"] = f"req-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    if not str(state.get("ceo_command_tag", "")).strip():
+        feature_slug = slugify(state.get("feature", ""), fallback="feature")
+        state["ceo_command_tag"] = f"{feature_slug}-{state['requirement_id']}"
+
+    run_tag = run_tag_for_state(state)
+    run_root = state_path.parent / "runs" / run_tag
+    for dirname in ("packets", "reports", "handoffs", "evidence", "progress"):
+        (run_root / dirname).mkdir(parents=True, exist_ok=True)
+
+    requirement_id = state.get("requirement_id", "")
+    feature = state.get("feature", "")
+    started_at = state.get("loop_started_at", "")
+    templates = {
+        "progress/overview.md": (
+            "# Loop Overview\n\n"
+            f"- requirement_id: `{requirement_id}`\n"
+            f"- feature: {feature}\n"
+            f"- started_at: {started_at}\n"
+            f"- run_tag: `{run_tag}`\n\n"
+            "## Purpose\n"
+            "- Describe the feature outcome and business intent.\n\n"
+            "## Resume Notes\n"
+            "- Add one-paragraph context so a new session can resume quickly.\n"
+        ),
+        "progress/current-gate.md": (
+            "# Current Gate\n\n"
+            "- active_story_id:\n"
+            "- active_status:\n"
+            "- current_owner:\n"
+            "- next_owner:\n"
+            "- next_action:\n"
+        ),
+        "progress/open-questions.md": (
+            "# Open Questions\n\n"
+            "Track unresolved `questions_for_user` and answers.\n\n"
+            "- [ ] question:\n"
+            "  - asked_at:\n"
+            "  - answer:\n"
+            "  - resolved_at:\n"
+        ),
+        "progress/session-notes.md": (
+            "# Session Notes\n\n"
+            "- date:\n"
+            "  - what_changed:\n"
+            "  - evidence_paths:\n"
+            "  - blockers:\n"
+        ),
+        "progress/checkpoints.md": (
+            "# Checkpoints\n\n"
+            "- [ ] Senior PM ready_for_next\n"
+            "- [ ] Product UX approved_for_architecture\n"
+            "- [ ] Architect pre-pass complete\n"
+            "- [ ] Developer ready_for_testing (or Architect story_already_implemented)\n"
+            "- [ ] Functional/UI/UX testing passed or not_applicable\n"
+            "- [ ] Architect docs_aligned_with_code\n"
+        ),
+    }
+    progress_docs: list[str] = []
+    for relative_path, content in templates.items():
+        full_path = run_root / relative_path
+        write_text_if_missing(full_path, content)
+        progress_docs.append(full_path.as_posix())
+
+    manifest = {
+        "created_at": now(),
+        "requirement_id": requirement_id,
+        "feature": feature,
+        "run_tag": run_tag,
+        "run_root": run_root.as_posix(),
+        "progress_docs": progress_docs,
+    }
+    manifest_path = run_root / "progress" / "run-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    state["run_root"] = run_root.as_posix()
+    state["progress_docs"] = progress_docs
 
 
 def sanitize_paths(values: list[str] | None) -> list[str]:
@@ -581,46 +661,6 @@ def sanitize_paths(values: list[str] | None) -> list[str]:
         seen.add(path)
         output.append(path)
     return output
-
-
-def resolve_changed_files_for_packet(
-    changed_files: list[str],
-    workstream_context: dict[str, Any],
-) -> list[str]:
-    explicit = sanitize_paths(changed_files)
-    if explicit:
-        return explicit
-    if workstream_context.get("mode") == "midstream":
-        scoped = sanitize_paths(workstream_context.get("in_scope_paths", []))
-        if scoped:
-            return scoped
-    return []
-
-
-def build_scope_guardrails(workstream_context: dict[str, Any]) -> list[str]:
-    mode = workstream_context.get("mode", "greenfield")
-    confirmed = bool(workstream_context.get("intake_confirmed"))
-    in_scope = sanitize_paths(workstream_context.get("in_scope_paths", []))
-    out_of_scope = sanitize_paths(workstream_context.get("out_of_scope_paths", []))
-    baseline_ref = str(workstream_context.get("baseline_ref", "")).strip()
-    guardrails: list[str] = []
-    if mode == "midstream":
-        guardrails.append(
-            "This story runs in midstream mode. Prefer incremental, in-place changes; avoid broad refactors unless required by acceptance criteria."
-        )
-        if not confirmed:
-            guardrails.append(
-                "Midstream intake is not yet confirmed. If scope ownership is ambiguous, return a blocking/failing decision requesting intake confirmation."
-            )
-    if baseline_ref:
-        guardrails.append(
-            f"Use baseline_ref={baseline_ref} to distinguish legacy context from story-era diffs."
-        )
-    if in_scope:
-        guardrails.append("Treat only these paths as in-scope unless explicitly expanded.")
-    if out_of_scope:
-        guardrails.append("Do not modify out-of-scope paths unless explicitly approved.")
-    return guardrails
 
 
 def current_git_branch(repo: Path) -> str:
@@ -661,7 +701,7 @@ def enforce_local_write_guardrails(repo: Path, role: str, sandbox: str, *, allow
 
 
 def role_artifact_path(state: dict[str, Any], story: dict[str, Any], role: str, kind: str) -> Path:
-    feature_slug = slugify(state.get("feature", ""), fallback="sdlc-run")
+    feature_slug = run_tag_for_state(state)
     story_id = story.get("id", "story")
     role_slug = slugify(role, fallback="role")
     return Path(".sdlc-loop") / "runs" / feature_slug / kind / story_id / f"{role_slug}-{kind[:-1]}.json"
@@ -802,7 +842,7 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
     if normalized == "Senior Product Manager":
         return (
             "You are the Senior Product Manager acting as PM + senior behavior designer. Use the CEO "
-            "requirement and the project vision doc to shape product-language user stories with explicit "
+            "requirement and the canonical project vision doc at docs/product-vision.md to shape product-language user stories with explicit "
             "UX behavior requirements. Maintain a dated context register at .sdlc-loop/srpm-context-log.md "
             "and update it every pass. If it is stale or contradictory, reset it yourself and record the "
             "reason/date. If the vision doc is missing or you cannot safely reset context without business "
@@ -812,7 +852,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "the currently selected story only (selected_story_summary + acceptance_criteria + non_goals + risks) "
             "before architecture begins. Reject vague scope, product concepts the user must learn, and feature "
             "creep. On rework, reconcile latest handoff findings first and reflect resolved vs unresolved "
-            "items in risks/backlog candidates/selected story summary. Use internal sequence: understand, plan, evaluate, self-critique, "
+            "items in risks/backlog candidates/selected story summary. If you return ask_ceo, include a "
+            "non-empty questions_for_user array with concrete questions. Use internal sequence: understand, plan, evaluate, self-critique, "
             "finalize. Return strict JSON matching the output_schema."
         )
     if normalized == "Product Leadership UX Reviewer":
@@ -822,7 +863,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "sequencing is sound, acceptance criteria are testable, non-goals are explicit, and UX behavior "
             "requirements protect a high-quality user outcome. Do not rewrite the whole plan unless needed; "
             "return targeted findings with clear approval or rework reasons. On rework, verify whether prior "
-            "review findings were actually resolved before adding new findings. Use internal sequence: "
+            "review findings were actually resolved before adding new findings. If you return ask_ceo, include "
+            "a non-empty questions_for_user array with concrete questions. Use internal sequence: "
             "understand, plan, evaluate, self-critique, finalize. Return strict JSON matching the output_schema."
         )
     if normalized == "Developer":
@@ -834,10 +876,9 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "verified, and known risks for this story only. Include a commit_plan using per-commit or commit-batch checkpoints "
             "based on git_context_for_role.suggested_test_granularity. Perform a quick self-review against "
             "architecture direction before handing off to testing. On rework, resolve prior failures first "
-            "and show resolved vs unresolved items in self_review_findings/known_risks. Use internal sequence: "
-            "understand, plan, implement, self-critique, finalize. Respect workstream_context and scope_guardrails; "
-            "if current scope is ambiguous in midstream mode, return blocked with missing context. "
-            "Return strict JSON matching the output_schema."
+            "and show resolved vs unresolved items in self_review_findings/known_risks. If you return blocked, "
+            "include a non-empty questions_for_user array with missing details. Use internal sequence: "
+            "understand, plan, implement, self-critique, finalize. Return strict JSON matching the output_schema."
         )
     if normalized == "Architect Reviewer":
         if story.get("status") == "architecture_docs_alignment":
@@ -850,10 +891,10 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
                 "use needs_docs_iteration when another architect pass is "
                 "required. Review whether Developer changes followed pre-pass architect intent and report "
                 "adherence gaps. Update .sdlc-loop/architecture-context-log.md with a dated entry. If docs "
-                "do not exist, create thorough architecture docs now, then run at least one validation pass. "
+                "do not exist, create thorough architecture docs now under docs/architecture (not root architecture.md), then run at least one validation pass. "
                 "On rework, reconcile prior architecture findings first and keep unresolved gaps explicit. "
-                "Use internal sequence: understand, map, compare, self-critique, finalize. Respect "
-                "workstream_context and scope_guardrails to prevent legacy/unrelated scope drift. Return strict JSON "
+                "If you return blocked, include a non-empty questions_for_user array with missing details. "
+                "Use internal sequence: understand, map, compare, self-critique, finalize. Return strict JSON "
                 "matching the output_schema."
             )
         return (
@@ -863,10 +904,13 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "docs/architecture/* in this pre-pass. Avoid point-by-point coding instructions; give intent, "
             "boundaries, constraints, and quality bars. Optimize for performance, simple extensibility, and "
             "local codebase fit. Hate unnecessary abstractions: allow an abstraction only when it removes "
-            "real complexity, protects a repeated boundary, or is already a local pattern. On rework, start "
+            "real complexity, protects a repeated boundary, or is already a local pattern. First assess whether "
+            "the selected story appears already implemented in the current repository state (code + git context). "
+            "If it is already implemented, return story_already_implemented with concise evidence so the workflow "
+            "can move directly to architecture_docs_alignment. On rework, start "
             "from prior architecture/product findings and explicitly call out unresolved blockers. Use internal "
-            "sequence: understand, plan, evaluate, self-critique, finalize. Respect workstream_context and "
-            "scope_guardrails to keep direction scoped to the selected story. Return strict JSON matching the "
+            "sequence: understand, plan, evaluate, self-critique, finalize. If you return blocked, include a "
+            "non-empty questions_for_user array with missing details. Return strict JSON matching the "
             "output_schema."
         )
     if normalized == "Functional Tester":
@@ -879,7 +923,6 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             f"listed here: {skills}. Validate and report validated_commit_scope from git_context_for_role "
             "using per-commit or commit-batch strategy. On rework, retest prior failing repro steps first. "
             "On fail, provide failure_reason and likely owner. "
-            "Respect workstream_context and scope_guardrails when selecting validation surfaces. "
             "Testing failures remain in the same test gate status until resolved. Return strict JSON matching "
             "the output_schema."
         )
@@ -890,9 +933,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UI stories, set gate_applicability "
             "to not_applicable with a short reason and return pass. On rework, retest prior UI failures first "
             "and mark resolved vs unresolved findings. On fail, provide failure_reason and "
-            "likely owner. Respect workstream_context and scope_guardrails for changed-surface selection. "
-            "UI failures remain in ui_testing status until resolved. Return strict JSON "
-            "matching the output_schema."
+            "likely owner. UI failures remain in ui_testing status until resolved. Return strict JSON matching "
+            "the output_schema."
         )
     if normalized == "UX Tester":
         return (
@@ -901,8 +943,7 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UX-impact stories, set "
             "gate_applicability to not_applicable with a short reason and return pass. On rework, retest "
             "prior UX failures first and mark resolved vs unresolved findings. On fail, provide "
-            "failure_reason and likely owner. Respect workstream_context and scope_guardrails for test "
-            "coverage boundaries. UX failures remain in ux_testing status until resolved. "
+            "failure_reason and likely owner. UX failures remain in ux_testing status until resolved. "
             "Return strict JSON matching the output_schema."
         )
     return (
@@ -948,15 +989,22 @@ def output_schema(role: str, story_status: str | None = None) -> dict[str, Any]:
             "validated_commit_scope",
             "verification",
         }:
-            properties[key] = {"type": "array"}
-        elif key in {"decision", "result", "generic_test_result"}:
+            properties[key] = {"type": "array", "items": {"type": "string"}}
+        elif key in {"decision", "result"}:
             properties[key] = {"type": "string", "enum": contract["decisions"]}
         else:
             properties[key] = {"type": "string"}
+    if normalized in {"Functional Tester", "UI Tester", "UX Tester"}:
+        properties["gate_applicability"] = {
+            "type": "string",
+            "enum": ["applicable", "not_applicable"],
+        }
+    properties["questions_for_user"] = {"type": "array", "items": {"type": "string"}}
+    required = list(properties.keys())
     return {
         "type": "object",
-        "additionalProperties": True,
-        "required": contract["required"],
+        "additionalProperties": False,
+        "required": required,
         "properties": properties,
     }
 
@@ -996,18 +1044,21 @@ def build_packet(
     changed_files: list[str],
     evidence: list[str],
 ) -> dict[str, Any]:
+    vision_doc = ensure_canonical_vision_doc_exists(repo)
     testing_skills = discover_testing_skills(repo) if normalize_role(role) == "Functional Tester" else []
-    workstream_context = ensure_state_defaults(state).get("workstream_context", {})
-    baseline_ref = str(workstream_context.get("baseline_ref", "")).strip()
-    changed_files_for_packet = resolve_changed_files_for_packet(changed_files, workstream_context)
+    changed_files_for_packet = sanitize_paths(changed_files)
+    baseline_ref = ""
     git_context_bundle = collect_git_context_bundle(repo, changed_files_for_packet, baseline_ref)
     git_context_for_role = build_role_git_context(git_context_bundle, role)
-    scope_guardrails = build_scope_guardrails(workstream_context)
     prompt = role_prompt(role, story, testing_skills)
     packet = {
         "packet_version": 1,
         "created_at": now(),
         "feature": state.get("feature", ""),
+        "requirement_id": state.get("requirement_id", ""),
+        "ceo_command_tag": run_tag_for_state(state),
+        "run_root": state.get("run_root", ""),
+        "progress_docs": state.get("progress_docs", []),
         "story": {
             "id": story["id"],
             "title": story["title"],
@@ -1020,10 +1071,9 @@ def build_packet(
         },
         "role": normalize_role(role),
         "repo": str(repo),
+        "project_vision_doc_path": str(vision_doc.relative_to(repo)),
         "changed_files": changed_files_for_packet,
         "evidence": evidence,
-        "workstream_context": workstream_context,
-        "scope_guardrails": scope_guardrails,
         "git_context_audit": {
             "head_commit": git_context_bundle.get("head_commit", ""),
             "warnings": git_context_bundle.get("warnings", []),
@@ -1039,7 +1089,7 @@ def build_packet(
             "message": (
                 f"{prompt}\n\n"
                 "Use shared vision doc, story packet, role_harness, git_context_for_role, changed files, "
-                "evidence, workstream_context, scope_guardrails, and required project testing skills. "
+                "evidence, and required project testing skills. "
                 "Return only JSON matching output_schema."
             ),
         },
@@ -1058,11 +1108,15 @@ def external_role_prompt(packet: dict[str, Any]) -> str:
         "You are an external Codex role agent running one SDLC gate.\n\n"
         "Hard execution guardrails:\n"
         + "\n".join(f"- {guardrail}" for guardrail in LOCAL_ONLY_GUARDRAILS)
-        + "\n- Respect packet.workstream_context and packet.scope_guardrails for story scope boundaries."
         + "\n\n"
         "Hard output rules:\n"
         "- Return exactly one JSON object and nothing else.\n"
         "- The JSON object must match packet.output_schema.\n"
+        "- Every array field must be an array of strings (not nested objects).\n"
+        "- Include every field listed in packet.output_schema.required.\n"
+        "- Use questions_for_user: [] unless decision is ask_ceo or blocked.\n"
+        "- For tester roles, use gate_applicability: applicable unless the gate is not applicable.\n"
+        "- If decision is ask_ceo or blocked, include a non-empty questions_for_user array.\n"
         "- If you cannot safely complete the role because of a guardrail or missing context, return the closest blocking/failing decision allowed by packet.output_schema.\n"
         "- Do not include Markdown fences.\n\n"
         "# SDLC role packet\n"
@@ -1129,12 +1183,36 @@ def load_report(path: str) -> dict[str, Any]:
         raise SystemExit(f"report is not valid JSON: {exc}") from exc
 
 
-def validate_report(role: str, report: dict[str, Any], story_status: str | None = None) -> list[str]:
+def architecture_doc_paths_from_report(report: dict[str, Any]) -> list[str]:
+    values = report.get("architecture_docs", []) or []
+    output: list[str] = []
+    for item in values:
+        if isinstance(item, str):
+            candidate = item.strip()
+            if candidate:
+                output.append(candidate)
+            continue
+        if isinstance(item, dict):
+            for key in ("path", "file", "doc", "doc_path"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    output.append(value.strip())
+                    break
+    return output
+
+
+def validate_report(
+    role: str,
+    report: dict[str, Any],
+    story_status: str | None = None,
+    *,
+    repo: Path | None = None,
+) -> list[str]:
     normalized = normalize_role(role)
     contract = report_contract(normalized, story_status)
     schema = output_schema(normalized, story_status)
     errors: list[str] = []
-    for key in contract["required"]:
+    for key in schema["required"]:
         if key not in report:
             errors.append(f"missing required field: {key}")
     for key, spec in schema["properties"].items():
@@ -1164,6 +1242,31 @@ def validate_report(role: str, report: dict[str, Any], story_status: str | None 
             errors.append("Senior Product Manager ready_for_next requires selected_story_summary")
         if not report.get("acceptance_criteria"):
             errors.append("Senior Product Manager ready_for_next requires acceptance_criteria")
+    if report.get("decision") in {"ask_ceo", "blocked"}:
+        questions = report.get("questions_for_user", [])
+        if not isinstance(questions, list) or not any(str(item).strip() for item in questions):
+            errors.append("decision ask_ceo/blocked requires non-empty questions_for_user array")
+    if normalized == "Architect Reviewer" and story_status == "architecture_docs_alignment":
+        decision = report.get("decision")
+        architecture_doc_paths = architecture_doc_paths_from_report(report)
+        if decision in {"docs_aligned_with_code", "needs_docs_iteration"} and not architecture_doc_paths:
+            errors.append(
+                "Architect Reviewer architecture_docs_alignment requires architecture_docs paths "
+                "under docs/architecture/"
+            )
+        for doc_path in architecture_doc_paths:
+            normalized_path = doc_path.lstrip("./")
+            if not normalized_path.startswith(f"{ARCHITECTURE_DOCS_DIR.as_posix()}/"):
+                errors.append(
+                    "architecture_docs entries must be under docs/architecture/: "
+                    f"{doc_path}"
+                )
+        if decision == "docs_aligned_with_code" and repo:
+            if not any(path.is_file() for path in (repo / ARCHITECTURE_DOCS_DIR).glob("**/*.md")):
+                errors.append(
+                    "docs_aligned_with_code requires at least one markdown architecture doc under "
+                    "docs/architecture/"
+                )
     return errors
 
 
@@ -1198,6 +1301,8 @@ def next_status_from_report(role: str, report: dict[str, Any], current_status: s
         if current_status == "architecture_design":
             if decision == "ready_for_dev":
                 return "in_dev"
+            if decision == "story_already_implemented":
+                return "architecture_docs_alignment"
             if decision == "needs_product_revision":
                 return "needs_product_revision"
             return "blocked"
@@ -1232,103 +1337,29 @@ def next_status_from_report(role: str, report: dict[str, Any], current_status: s
 def cmd_init(args: argparse.Namespace) -> None:
     path = Path(args.state)
     state = load_state(path)
+    state["loop_started_at"] = now()
     state["feature"] = args.feature
-    add_event(state, {"type": "init", "feature": args.feature})
-    save_state(path, state)
-    print(f"initialized sdlc loop: {args.feature}")
-
-
-def cmd_intake(args: argparse.Namespace) -> None:
-    path = Path(args.state)
-    state = load_state(path)
-    repo = repo_path(args.repo)
-    context = state.setdefault("workstream_context", default_workstream_context())
-
-    if args.reset:
-        state["workstream_context"] = default_workstream_context()
-        add_event(state, {"type": "intake_reset"})
-        save_state(path, state)
-        print("workstream intake reset to greenfield defaults")
-        return
-
-    ok, status_output = run_git(repo, ["status", "--short"])
-    status_short = status_output if ok else ""
-    ok_head, head_output = run_git(repo, ["rev-parse", "--short", "HEAD"])
-    default_baseline = head_output if ok_head else "HEAD"
-
-    mode = args.mode
-    baseline_ref = (args.baseline_ref or "").strip()
-    in_scope_paths = sanitize_paths(args.in_scope)
-    out_of_scope_paths = sanitize_paths(args.out_of_scope)
-    notes = [note.strip() for note in (args.note or []) if note.strip()]
-
-    if args.ask:
-        print("midstream intake questionnaire")
-        if status_short:
-            print("\ncurrent git status --short:")
-            print(status_short)
-            print("")
-        if not mode:
-            is_midstream = prompt_yes_no(
-                "Is this feature being added while other work is already in progress?",
-                default=bool(status_short),
-            )
-            mode = "midstream" if is_midstream else "greenfield"
-        if not baseline_ref:
-            baseline_ref = prompt_text(
-                "Baseline ref that separates legacy context from this story (commit/tag/ref)",
-                default=default_baseline,
-            )
-        if not in_scope_paths:
-            in_scope_raw = prompt_text(
-                "Optional in-scope paths (comma-separated, leave empty for none)",
-                default="",
-            )
-            if in_scope_raw:
-                in_scope_paths = sanitize_paths(in_scope_raw.split(","))
-        if not out_of_scope_paths:
-            out_of_scope_raw = prompt_text(
-                "Optional out-of-scope paths (comma-separated, leave empty for none)",
-                default="",
-            )
-            if out_of_scope_raw:
-                out_of_scope_paths = sanitize_paths(out_of_scope_raw.split(","))
-        note_value = prompt_text(
-            "Optional intake note (leave empty to skip)",
-            default="",
-        )
-        if note_value:
-            notes.append(note_value)
-
-    if mode and mode not in WORKSTREAM_MODES:
-        raise SystemExit(f"invalid intake mode: {mode}")
-
-    if mode:
-        context["mode"] = mode
-    if baseline_ref:
-        context["baseline_ref"] = baseline_ref
-    if in_scope_paths:
-        context["in_scope_paths"] = in_scope_paths
-    if out_of_scope_paths:
-        context["out_of_scope_paths"] = out_of_scope_paths
-    if notes:
-        context.setdefault("notes", [])
-        context["notes"].extend(notes)
-    context["intake_confirmed"] = True
-    context["captured_at"] = now()
-
+    feature_slug = slugify(args.feature, fallback="feature")
+    state["requirement_id"] = f"req-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    state["ceo_command_tag"] = f"{feature_slug}-{state['requirement_id']}"
+    ensure_loop_tracking_artifacts(path, state)
     add_event(
         state,
         {
-            "type": "intake_update",
-            "mode": context.get("mode"),
-            "baseline_ref": context.get("baseline_ref", ""),
-            "in_scope_count": len(context.get("in_scope_paths", [])),
-            "out_of_scope_count": len(context.get("out_of_scope_paths", [])),
+            "type": "init",
+            "feature": args.feature,
+            "requirement_id": state["requirement_id"],
+            "ceo_command_tag": state["ceo_command_tag"],
+            "run_root": state["run_root"],
         },
     )
     save_state(path, state)
-    print(json.dumps({"workstream_context": context}, indent=2, sort_keys=True))
+    print(f"initialized sdlc loop: {args.feature}")
+    print(f"requirement_id: {state['requirement_id']}")
+    print(f"run_root: {state['run_root']}")
+    print("progress_docs:")
+    for doc_path in state.get("progress_docs", []):
+        print(f"- {doc_path}")
 
 
 def cmd_add_story(args: argparse.Namespace) -> None:
@@ -1462,7 +1493,10 @@ def cmd_discover_testing_skills(args: argparse.Namespace) -> None:
 
 
 def cmd_packet(args: argparse.Namespace) -> None:
-    state = load_state(Path(args.state))
+    state_path = Path(args.state)
+    state = load_state(state_path)
+    ensure_loop_tracking_artifacts(state_path, state)
+    save_state(state_path, state)
     story = selected_story(state, args.id)
     repo = repo_path(args.repo)
     role = role_for_story(story, args.owner)
@@ -1485,6 +1519,8 @@ def cmd_packet(args: argparse.Namespace) -> None:
 def cmd_run_role(args: argparse.Namespace) -> None:
     state_path = Path(args.state)
     state = load_state(state_path)
+    ensure_loop_tracking_artifacts(state_path, state)
+    save_state(state_path, state)
     story = selected_story(state, args.id)
     repo = repo_path(args.repo)
     role = role_for_story(story, args.owner)
@@ -1535,7 +1571,7 @@ def cmd_run_role(args: argparse.Namespace) -> None:
         raise SystemExit(f"external Codex role did not write report: {report_path}")
 
     report = load_report(str(report_path))
-    errors = validate_report(role, report, story.get("status", ""))
+    errors = validate_report(role, report, story.get("status", ""), repo=repo)
     if errors:
         for error in errors:
             print(f"invalid: {error}")
@@ -1586,6 +1622,7 @@ def report_findings(report: dict[str, Any]) -> list[str]:
         "self_review_findings",
         "commit_plan",
         "validated_commit_scope",
+        "questions_for_user",
     ):
         for item in report.get(key, []) or []:
             values.append(json.dumps(item, sort_keys=True) if not isinstance(item, str) else item)
@@ -1640,7 +1677,7 @@ def cmd_advance(args: argparse.Namespace) -> None:
     role = normalize_role(args.owner or role_for_story(story, None))
     warn_if_tmp_artifact(args.report, "report path")
     report = load_report(args.report)
-    errors = validate_report(role, report, story.get("status", ""))
+    errors = validate_report(role, report, story.get("status", ""), repo=Path.cwd())
     if errors:
         for error in errors:
             print(f"invalid: {error}")
@@ -1665,17 +1702,6 @@ def build_parser() -> argparse.ArgumentParser:
     init = subparsers.add_parser("init")
     init.add_argument("--feature", required=True)
     init.set_defaults(func=cmd_init)
-
-    intake = subparsers.add_parser("intake")
-    intake.add_argument("--repo", default=".")
-    intake.add_argument("--mode", choices=sorted(WORKSTREAM_MODES))
-    intake.add_argument("--baseline-ref")
-    intake.add_argument("--in-scope", action="append", help="Path that belongs to the current story scope.")
-    intake.add_argument("--out-of-scope", action="append", help="Path to avoid touching for this story.")
-    intake.add_argument("--note", action="append")
-    intake.add_argument("--ask", action="store_true", help="Run an interactive intake questionnaire.")
-    intake.add_argument("--reset", action="store_true", help="Reset workstream intake to default greenfield mode.")
-    intake.set_defaults(func=cmd_intake)
 
     add_story = subparsers.add_parser("add-story")
     add_story.add_argument("--id")
