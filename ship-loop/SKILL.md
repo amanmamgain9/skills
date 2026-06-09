@@ -74,6 +74,7 @@ python3 /home/aman/.codex/skills/ship-loop/scripts/story_loop.py run-role \
 6. Validates the report against the role schema.
 7. Advances state only when `--advance` is provided and validation passes.
 8. Enforces canonical doc locations: requires `docs/product-vision.md` for all role packets, and enforces `docs/architecture/` paths for architect post-pass docs alignment reports.
+9. Emits periodic waiting heartbeats during external role execution and updates `.sdlc-loop/runs/<ceo_command_tag>/progress/current-gate.md` with running/failed/validated phase details.
 
 Every external role prompt includes these guardrails:
 
@@ -349,7 +350,7 @@ Architecture docs location:
 This is mandatory for each selected story:
 
 - pre-pass: identify entrypoints plus independent and important components, assess whether the selected story is already implemented in current code/git context, then either issue high-level `ready_for_dev` instructions or return `story_already_implemented`; do not modify `docs/architecture/*` in this pass
-- post-pass: verify final code/commits and update architecture docs so they reflect current behavior and boundaries (documentation-only pass; do not change product code)
+- post-pass: run exploration/verification first, then update architecture docs so they reflect current behavior and boundaries (documentation-only pass; do not change product code)
 - if architecture docs do not exist, create thorough docs before closing the post-pass
 
 Each dated architecture log entry must include at minimum:
@@ -360,7 +361,14 @@ Each dated architecture log entry must include at minimum:
 - independent/important components map
 - architectural boundaries and dependencies
 - docs created/updated paths
+- verified commit for docs alignment, when post-pass accepts
 - change note since previous entry
+
+Post-pass report shape rules:
+
+- all array fields must be arrays of strings, not nested objects
+- `architecture_docs` entries must be bare repo-relative paths under `docs/architecture/`, such as `docs/architecture/README.md`
+- `component_doc_coverage` entries should map one important component to a doc path or section in one string
 
 ### Architecture Documentation Loop (Architect-Owned)
 
@@ -368,22 +376,24 @@ Architect must iterate until docs are correct, not just "present".
 
 Run this loop during post-pass (`architecture_docs_alignment`):
 
-1. Identify entrypoints (route handlers, app bootstrap, workers, jobs, CLI commands, API edges).
-2. Build/refresh component map (independent and important components, boundaries, dependencies).
-3. Compare docs vs current code + latest commits for mismatch/gaps.
-4. Update `docs/architecture/*` and `.sdlc-loop/architecture-context-log.md`.
-5. Re-check for unresolved gaps.
+1. Explore and verify current code first: identify current HEAD commit, entrypoints (route handlers, app bootstrap, workers, jobs, CLI commands, API edges), and independent/important components.
+2. Build/refresh the component map (boundaries, dependencies, and doc coverage needed for each component).
+3. Compare existing docs vs current code + latest commits for mismatch/gaps.
+4. Generate or update `docs/architecture/*` and `.sdlc-loop/architecture-context-log.md`.
+5. Read docs back and re-check component coverage against the exploration map.
+6. Record `architecture_verified=true` and `verified_against_commit=<HEAD>` only when docs match the explored code snapshot.
 
 Decision for each loop pass:
 
 - `needs_docs_iteration`: another architect pass is required; remain in current architect status
-- `docs_aligned_with_code`: post-pass is complete and architecture docs match shipped code
+- `docs_aligned_with_code`: post-pass is complete, architecture docs match shipped code, every important component has doc coverage, and `verified_against_commit` matches current HEAD
 - `needs_dev_rework` / `needs_product_revision` / `blocked`: route to owner as needed
 
 Minimum pass policy:
 
 - at least one pre-pass and one post-pass are required
 - if docs are missing, post-pass must include thorough doc generation plus one validation pass
+- `docs_aligned_with_code` requires non-empty exploration notes, component doc coverage, docs generation summary, `architecture_verified=true`, and a verified commit
 
 Pre-pass policy:
 
@@ -404,6 +414,10 @@ Must output:
 
 - backlog candidates with product-language user stories and explicit UX behavior requirements
 - selected story summary for the currently selected story only
+- user intent map for the selected story
+- step-by-step interaction flows for the selected story, including visible system responses
+- keyboard and mouse/pointer operation paths for every interactive surface in the selected story
+- experience quality bar describing what must feel effortless, fast, trustworthy, or unusually good
 - acceptance criteria
 - non-goals
 - risks and open questions
@@ -432,6 +446,7 @@ Must output:
 
 - product-leadership review findings (scope quality, prioritization quality, user-value coherence)
 - UX behavior quality findings (clarity, testability, and expected user outcome quality)
+- explicit review of the Senior PM user intent map, interaction flow steps, keyboard/mouse path, and experience quality bar
 - decision: `approved_for_architecture`, `needs_product_revision`, or `ask_ceo`
 - when decision is `ask_ceo`: non-empty `questions_for_user`
 
@@ -517,7 +532,6 @@ Must output:
 - likely owner for each failure
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
-- `gate_applicability`: `applicable | not_applicable`
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -544,7 +558,7 @@ Must output:
 - design-system consistency findings
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
-- `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
+- optional `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -570,7 +584,7 @@ Must output:
 - expectation-alignment findings
 - failure reason (`failure_reason`) for each failed run
 - validated commit scope tested (`validated_commit_scope`)
-- `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
+- optional `gate_applicability`: `applicable | not_applicable` (+ short reason when not applicable)
 - decision: `pass` or `fail`
 
 Escalate when:
@@ -615,12 +629,19 @@ Must reject:
 - feature work that does not clearly help the user finish their real task
 - UI that requires learning product concepts before action
 - stories that do not specify how the product should behave for the user
+- stories that do not map user intent into concrete interaction steps
+- stories that omit keyboard and pointer operation paths for interactive work
+- stories that settle for functional CRUD when the requirement calls for a high-quality experience
 - shipping many half-finished stories instead of one completed story
 
 Must produce for the selected story:
 
 - backlog candidates for the feature cycle
 - polished selected-story summary (currently selected story only) with UX behavior requirements
+- user intent map
+- interaction flow steps
+- keyboard and mouse/pointer path
+- experience quality bar
 - acceptance criteria
 - non-goals
 - risks
@@ -639,6 +660,7 @@ Owns:
 Must produce:
 
 - review findings for product quality and UX behavior quality
+- explicit critique of whether Senior PM output is detailed enough for architecture and testing to reason about actual user steps
 - explicit approval or rework rationale
 - decision: `approved_for_architecture`, `needs_product_revision`, or `ask_ceo`
 
@@ -685,18 +707,22 @@ This role hates too many abstractions. It should allow an abstraction only when 
 This role runs two architect gates per selected story:
 
 - pre-pass (`architecture_design`): define high-level technical direction before development and determine if the story is already implemented (`story_already_implemented`) using current code/git context (no edits to `docs/architecture/*`)
-- post-pass (`architecture_docs_alignment`): after tester gates pass (or immediately after pre-pass if Architect returned `story_already_implemented`), reconcile architecture docs with final implemented code; documentation-only, no product code edits
+- post-pass (`architecture_docs_alignment`): after tester gates pass (or immediately after pre-pass if Architect returned `story_already_implemented`), first explore/verify final code and current HEAD, then reconcile architecture docs with final implemented code; documentation-only, no product code edits
 
 These gates may be run by the same persona or different personas, as long as they use the same Architect Reviewer contract.
 
 If architecture docs are missing, this role must generate thorough docs in `docs/architecture/` during post-pass and log the action in `.sdlc-loop/architecture-context-log.md`.
 
-In post-pass, this role may run multiple iterations until architecture docs match code reality and entrypoint/component mapping is accurate.
+In post-pass, this role may run multiple iterations until architecture docs match code reality, entrypoint/component mapping is accurate, and every important component has explicit doc coverage.
 
 Must produce:
 
 - entrypoint map
 - independent/important components map
+- architecture exploration/verification notes
+- component-to-doc coverage map
+- docs generation/update summary
+- architecture verification boolean and verified commit
 - technical direction (high-level guardrails, not point-by-point implementation steps)
 - performance considerations
 - extension points
@@ -880,6 +906,11 @@ Evidence should include file paths, screenshots when available, command output s
 ## External Role Prompts
 
 Role gates should run through `story_loop.py run-role` by default, including Developer. Use blocking execution: run one external role process, wait for its report, validate/advance, then run the next role. Do not run concurrent role processes for the same story. Prefer `run-role`; use `packet` only when you need to inspect or debug the prompt before execution. Pass screenshots and verification evidence through `--evidence` or packet artifacts. Do not pass your intended conclusion.
+
+Visibility rule for long-running gates:
+
+- during external role waits, surface explicit heartbeat updates (gate, elapsed time, report target) instead of generic "still running" prose
+- read `.sdlc-loop/runs/<ceo_command_tag>/progress/current-gate.md` when diagnosing stalls
 
 After the external role returns, `run-role` writes its strict JSON report under `.sdlc-loop/runs/<ceo_command_tag>/reports/<story-id>/` by default. If `--advance` was not used, run `story_loop.py validate-report`, then run `story_loop.py advance` only if validation passes and the finding has been verified or accepted.
 

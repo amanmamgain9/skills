@@ -15,6 +15,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 
@@ -110,6 +111,10 @@ REPORT_CONTRACTS: dict[str, dict[str, Any]] = {
             "decision",
             "backlog_candidates",
             "selected_story_summary",
+            "user_intent_map",
+            "interaction_flow_steps",
+            "keyboard_mouse_path",
+            "experience_quality_bar",
             "acceptance_criteria",
             "non_goals",
             "risks",
@@ -198,6 +203,7 @@ ARCHITECT_STATUS_CONTRACTS: dict[str, dict[str, Any]] = {
     "architecture_docs_alignment": {
         "required": [
             "decision",
+            "architecture_exploration",
             "entrypoints",
             "important_components",
             "technical_direction",
@@ -206,6 +212,10 @@ ARCHITECT_STATUS_CONTRACTS: dict[str, dict[str, Any]] = {
             "abstraction_limits",
             "risks",
             "adherence_review",
+            "component_doc_coverage",
+            "docs_generation_summary",
+            "architecture_verified",
+            "verified_against_commit",
             "architecture_docs",
             "architecture_log_updates",
         ],
@@ -233,6 +243,10 @@ ROLE_HARNESS: dict[str, dict[str, list[str]]] = {
         "must_deliver": [
             "backlog_candidates_with_product_language_ux_behavior_requirements",
             "selected_story_summary_for_current_cycle_only",
+            "user_intent_map_for_selected_story",
+            "step_by_step_interaction_flows_for_selected_story",
+            "keyboard_and_mouse_operation_paths",
+            "experience_quality_bar_for_what_must_feel_excellent",
             "acceptance_criteria",
             "non_goals",
             "risks_and_open_questions",
@@ -278,6 +292,8 @@ ROLE_HARNESS: dict[str, dict[str, list[str]]] = {
         "must_deliver": [
             "entrypoint_map",
             "important_components_map",
+            "postpass_exploration_before_doc_generation",
+            "component_doc_coverage_map_for_postpass",
             "current_state_completion_assessment",
             "high_level_technical_direction_not_step_by_step",
             "abstraction_limits",
@@ -285,6 +301,7 @@ ROLE_HARNESS: dict[str, dict[str, list[str]]] = {
             "performance_considerations",
             "developer_adherence_review_against_architect_intent",
             "architecture_docs_created_or_updated_in_postpass_only",
+            "architecture_verified_boolean_and_verified_commit_for_postpass",
             "dated_architecture_log_update_in_repo",
         ],
         "escalate_when": [
@@ -649,6 +666,44 @@ def ensure_loop_tracking_artifacts(state_path: Path, state: dict[str, Any]) -> N
     state["progress_docs"] = progress_docs
 
 
+def update_current_gate_progress(
+    state: dict[str, Any],
+    story: dict[str, Any],
+    role: str,
+    phase: str,
+    *,
+    packet_path: Path | None = None,
+    report_path: Path | None = None,
+    elapsed_seconds: int | None = None,
+    note: str = "",
+) -> None:
+    run_root_value = str(state.get("run_root", "")).strip()
+    if not run_root_value:
+        return
+    current_gate_path = Path(run_root_value) / "progress" / "current-gate.md"
+    current_gate_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Current Gate",
+        "",
+        f"- requirement_id: {state.get('requirement_id', '')}",
+        f"- run_tag: {run_tag_for_state(state)}",
+        f"- story_id: {story.get('id', '')}",
+        f"- story_status: {story.get('status', '')}",
+        f"- active_role: {normalize_role(role)}",
+        f"- phase: {phase}",
+        f"- updated_at: {now()}",
+    ]
+    if elapsed_seconds is not None:
+        lines.append(f"- elapsed_seconds: {elapsed_seconds}")
+    if packet_path:
+        lines.append(f"- packet_path: {packet_path.as_posix()}")
+    if report_path:
+        lines.append(f"- report_path: {report_path.as_posix()}")
+    if note:
+        lines.append(f"- note: {note}")
+    current_gate_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def sanitize_paths(values: list[str] | None) -> list[str]:
     if not values:
         return []
@@ -849,10 +904,16 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "direction, return ask_ceo instead of guessing. You own story sequencing after initial "
             "requirement intake: do not repeatedly ask CEO/user to choose stories unless a hard blocker "
             "requires escalation. In one gate, produce backlog_candidates for this feature cycle and finalize "
-            "the currently selected story only (selected_story_summary + acceptance_criteria + non_goals + risks) "
-            "before architecture begins. Reject vague scope, product concepts the user must learn, and feature "
-            "creep. On rework, reconcile latest handoff findings first and reflect resolved vs unresolved "
-            "items in risks/backlog candidates/selected story summary. If you return ask_ceo, include a "
+            "the currently selected story only before architecture begins. For the selected story, think like "
+            "a senior interaction designer: identify the user's real-world intent, then write concrete user "
+            "scenarios and step-by-step interaction flows that include what the user clicks, types, tabs to, "
+            "confirms, cancels, or recovers from, and what the system visibly changes after each step. Include "
+            "both pointer and keyboard paths whenever the surface is interactive. Define the experience quality "
+            "bar: what must feel effortless, fast, trustworthy, or unusually good, not merely functional. "
+            "Acceptance criteria must be grounded in those flows. Reject vague scope, product concepts the user "
+            "must learn, generic dashboard behavior, thin CRUD stories, and feature creep. On rework, reconcile "
+            "latest handoff findings first and reflect resolved vs unresolved items in risks/backlog candidates/"
+            "selected story summary. If you return ask_ceo, include a "
             "non-empty questions_for_user array with concrete questions. Use internal sequence: understand, plan, evaluate, self-critique, "
             "finalize. Return strict JSON matching the output_schema."
         )
@@ -861,7 +922,9 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "You are the Product Leadership UX Reviewer. Review the Senior Product Manager output as a "
             "combined product leader + UX behavior lead. Validate that the selected story is coherent, "
             "sequencing is sound, acceptance criteria are testable, non-goals are explicit, and UX behavior "
-            "requirements protect a high-quality user outcome. Do not rewrite the whole plan unless needed; "
+            "requirements protect a high-quality user outcome. Reject PM output that lacks user intent mapping, "
+            "step-by-step interaction flows, mouse/keyboard operation paths, recovery/cancel behavior for "
+            "interactive work, or a concrete experience quality bar. Do not rewrite the whole plan unless needed; "
             "return targeted findings with clear approval or rework reasons. On rework, verify whether prior "
             "review findings were actually resolved before adding new findings. If you return ask_ceo, include "
             "a non-empty questions_for_user array with concrete questions. Use internal sequence: "
@@ -884,14 +947,22 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
         if story.get("status") == "architecture_docs_alignment":
             return (
                 "You are the Architect Reviewer running the post-testing architecture documentation alignment pass. "
-                "Inspect final implemented code and recent commits, identify entrypoints and "
-                "independent/important components, and reconcile architecture docs under docs/architecture "
-                "so they match the latest system behavior and boundaries. This pass is documentation-only: "
-                "do not change product code. Iterate doc generation/checking passes until gaps are closed; "
-                "use needs_docs_iteration when another architect pass is "
-                "required. Review whether Developer changes followed pre-pass architect intent and report "
-                "adherence gaps. Update .sdlc-loop/architecture-context-log.md with a dated entry. If docs "
-                "do not exist, create thorough architecture docs now under docs/architecture (not root architecture.md), then run at least one validation pass. "
+                "Run this as two mandatory phases. Phase 1 is exploration/verification: inspect final implemented "
+                "code, current HEAD commit, git context, recent commits, entrypoints, and independent/important "
+                "components before changing docs. Phase 2 is documentation generation/alignment: create or update "
+                "architecture docs under docs/architecture so every important component from Phase 1 has explicit "
+                "documentation coverage, either in its own doc or a named section in a broader doc. This pass is "
+                "documentation-only: do not change product code. After docs are written, read them back and compare "
+                "against the Phase 1 component map. Return needs_docs_iteration when any important component lacks "
+                "coverage, any doc/code mismatch remains, or another architect pass is required. Return "
+                "docs_aligned_with_code only when architecture_verified is true and verified_against_commit is the "
+                "current HEAD commit used for verification. Review whether Developer changes followed pre-pass "
+                "architect intent and report adherence gaps. Update .sdlc-loop/architecture-context-log.md with a "
+                "dated entry including the verified commit. If docs do not exist, create thorough architecture docs "
+                "now under docs/architecture (not root architecture.md), then run at least one validation pass. "
+                "All array fields must contain strings only. In architecture_docs, return bare repo-relative "
+                "paths such as docs/architecture/README.md, not prose sentences. In component_doc_coverage, use "
+                "strings like 'ComponentName -> docs/architecture/component.md#section: covered boundaries and flow'. "
                 "On rework, reconcile prior architecture findings first and keep unresolved gaps explicit. "
                 "If you return blocked, include a non-empty questions_for_user array with missing details. "
                 "Use internal sequence: understand, map, compare, self-critique, finalize. Return strict JSON "
@@ -961,17 +1032,23 @@ def output_schema(role: str, story_status: str | None = None) -> dict[str, Any]:
             "acceptance_criteria",
             "abstraction_limits",
             "adherence_review",
+            "architecture_exploration",
             "architecture_docs",
             "architecture_log_updates",
             "changed_files",
+            "component_doc_coverage",
             "commit_plan",
             "context_register_updates",
             "developer_context_updates",
             "backlog_candidates",
+            "docs_generation_summary",
             "entrypoints",
+            "experience_quality_bar",
             "failures",
             "findings",
             "important_components",
+            "interaction_flow_steps",
+            "keyboard_mouse_path",
             "known_risks",
             "non_goals",
             "performance_considerations",
@@ -984,12 +1061,15 @@ def output_schema(role: str, story_status: str | None = None) -> dict[str, Any]:
             "technical_direction",
             "extension_points",
             "ui_findings",
+            "user_intent_map",
             "ux_quality_risks",
             "ux_findings",
             "validated_commit_scope",
             "verification",
         }:
             properties[key] = {"type": "array", "items": {"type": "string"}}
+        elif key == "architecture_verified":
+            properties[key] = {"type": "boolean"}
         elif key in {"decision", "result"}:
             properties[key] = {"type": "string", "enum": contract["decisions"]}
         else:
@@ -1134,6 +1214,7 @@ def run_external_codex_role(
     model: str | None,
     search: bool,
     stream: bool,
+    status_interval_sec: int,
 ) -> subprocess.CompletedProcess[str]:
     schema_handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     with schema_handle:
@@ -1163,15 +1244,58 @@ def run_external_codex_role(
     if stream:
         cmd.append("--json")
     cmd.append("-")
+    start = monotonic()
+    interval = max(5, status_interval_sec)
+    process: subprocess.Popen[str] | None = None
     try:
-        return subprocess.run(
+        process = subprocess.Popen(
             cmd,
             cwd=repo,
-            input=prompt,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            check=False,
         )
+        stdout = ""
+        stderr = ""
+        send_prompt = True
+        while True:
+            try:
+                if send_prompt:
+                    stdout, stderr = process.communicate(input=prompt, timeout=interval)
+                    send_prompt = False
+                else:
+                    stdout, stderr = process.communicate(timeout=interval)
+                break
+            except subprocess.TimeoutExpired:
+                send_prompt = False
+                elapsed = int(monotonic() - start)
+                print(
+                    "status: external role still running "
+                    f"({elapsed}s elapsed, report target: {report_path})",
+                    flush=True,
+                )
+        elapsed_total = int(monotonic() - start)
+        print(
+            "status: external role finished "
+            f"(exit_code={process.returncode}, elapsed={elapsed_total}s)",
+            flush=True,
+        )
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=process.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
+        )
+    except BaseException:
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        raise
     finally:
         schema_path.unlink(missing_ok=True)
 
@@ -1224,6 +1348,8 @@ def validate_report(
             errors.append(f"invalid type for {key}: expected array")
         if expected_type == "string" and not isinstance(value, str):
             errors.append(f"invalid type for {key}: expected string")
+        if expected_type == "boolean" and not isinstance(value, bool):
+            errors.append(f"invalid type for {key}: expected boolean")
     decision_key = None
     for key in ("decision", "result"):
         if key in report:
@@ -1240,6 +1366,14 @@ def validate_report(
             errors.append("Senior Product Manager ready_for_next requires non-empty backlog_candidates")
         if not report.get("selected_story_summary"):
             errors.append("Senior Product Manager ready_for_next requires selected_story_summary")
+        if not report.get("user_intent_map"):
+            errors.append("Senior Product Manager ready_for_next requires user_intent_map")
+        if not report.get("interaction_flow_steps"):
+            errors.append("Senior Product Manager ready_for_next requires interaction_flow_steps")
+        if not report.get("keyboard_mouse_path"):
+            errors.append("Senior Product Manager ready_for_next requires keyboard_mouse_path")
+        if not report.get("experience_quality_bar"):
+            errors.append("Senior Product Manager ready_for_next requires experience_quality_bar")
         if not report.get("acceptance_criteria"):
             errors.append("Senior Product Manager ready_for_next requires acceptance_criteria")
     if report.get("decision") in {"ask_ceo", "blocked"}:
@@ -1261,12 +1395,45 @@ def validate_report(
                     "architecture_docs entries must be under docs/architecture/: "
                     f"{doc_path}"
                 )
+        if decision == "docs_aligned_with_code":
+            if report.get("architecture_verified") is not True:
+                errors.append("docs_aligned_with_code requires architecture_verified=true")
+            verified_commit = str(report.get("verified_against_commit", "")).strip()
+            if not verified_commit:
+                errors.append("docs_aligned_with_code requires non-empty verified_against_commit")
+            if not report.get("architecture_exploration"):
+                errors.append("docs_aligned_with_code requires non-empty architecture_exploration")
+            if not report.get("docs_generation_summary"):
+                errors.append("docs_aligned_with_code requires non-empty docs_generation_summary")
+            component_coverage = report.get("component_doc_coverage", [])
+            if not component_coverage:
+                errors.append("docs_aligned_with_code requires non-empty component_doc_coverage")
+            important_components = report.get("important_components", [])
+            if isinstance(component_coverage, list) and isinstance(important_components, list):
+                if len(component_coverage) < len(important_components):
+                    errors.append(
+                        "docs_aligned_with_code requires component_doc_coverage for every "
+                        "important_components entry"
+                    )
         if decision == "docs_aligned_with_code" and repo:
+            ok_head, head_commit = run_git(repo, ["rev-parse", "HEAD"])
+            verified_commit = str(report.get("verified_against_commit", "")).strip()
+            if ok_head and verified_commit:
+                if not (head_commit.startswith(verified_commit) or verified_commit.startswith(head_commit)):
+                    errors.append(
+                        "verified_against_commit does not match current HEAD: "
+                        f"{verified_commit} != {head_commit}"
+                    )
             if not any(path.is_file() for path in (repo / ARCHITECTURE_DOCS_DIR).glob("**/*.md")):
                 errors.append(
                     "docs_aligned_with_code requires at least one markdown architecture doc under "
                     "docs/architecture/"
                 )
+            for doc_path in architecture_doc_paths:
+                normalized_path = doc_path.lstrip("./")
+                if normalized_path.startswith(f"{ARCHITECTURE_DOCS_DIR.as_posix()}/"):
+                    if not (repo / normalized_path).is_file():
+                        errors.append(f"architecture doc path does not exist: {doc_path}")
     return errors
 
 
@@ -1551,23 +1718,69 @@ def cmd_run_role(args: argparse.Namespace) -> None:
     print(f"sandbox: {sandbox}")
     print(f"packet: {packet_path}")
     print(f"report: {report_path}")
-    result = run_external_codex_role(
-        packet=packet,
-        repo=repo,
+    update_current_gate_progress(
+        state,
+        story,
+        role,
+        "external_role_running",
+        packet_path=packet_path,
         report_path=report_path,
-        codex_bin=args.codex_bin,
-        sandbox=sandbox,
-        model=args.model,
-        search=args.search,
-        stream=args.stream,
+        note="Launched external role process and waiting for report.",
     )
+    run_started = monotonic()
+    try:
+        result = run_external_codex_role(
+            packet=packet,
+            repo=repo,
+            report_path=report_path,
+            codex_bin=args.codex_bin,
+            sandbox=sandbox,
+            model=args.model,
+            search=args.search,
+            stream=args.stream,
+            status_interval_sec=args.status_interval_sec,
+        )
+    except Exception as exc:
+        run_elapsed = int(monotonic() - run_started)
+        update_current_gate_progress(
+            state,
+            story,
+            role,
+            "external_role_runtime_error",
+            packet_path=packet_path,
+            report_path=report_path,
+            elapsed_seconds=run_elapsed,
+            note=f"{type(exc).__name__}: {exc}",
+        )
+        raise SystemExit(f"external Codex role runtime error: {type(exc).__name__}: {exc}")
+    run_elapsed = int(monotonic() - run_started)
     if result.stdout:
         print(result.stdout.rstrip())
     if result.stderr:
         print(result.stderr.rstrip(), file=sys.stderr)
     if result.returncode != 0:
+        update_current_gate_progress(
+            state,
+            story,
+            role,
+            "external_role_failed",
+            packet_path=packet_path,
+            report_path=report_path,
+            elapsed_seconds=run_elapsed,
+            note=f"External role exited with code {result.returncode}.",
+        )
         raise SystemExit(f"external Codex role failed with exit code {result.returncode}")
     if not report_path.exists():
+        update_current_gate_progress(
+            state,
+            story,
+            role,
+            "external_role_missing_report",
+            packet_path=packet_path,
+            report_path=report_path,
+            elapsed_seconds=run_elapsed,
+            note="External role exited without writing the report file.",
+        )
         raise SystemExit(f"external Codex role did not write report: {report_path}")
 
     report = load_report(str(report_path))
@@ -1575,8 +1788,28 @@ def cmd_run_role(args: argparse.Namespace) -> None:
     if errors:
         for error in errors:
             print(f"invalid: {error}")
+        update_current_gate_progress(
+            state,
+            story,
+            role,
+            "external_role_report_invalid",
+            packet_path=packet_path,
+            report_path=report_path,
+            elapsed_seconds=run_elapsed,
+            note="External role returned a report that failed schema/contract validation.",
+        )
         raise SystemExit(2)
     print(f"report valid for {normalize_role(role)}")
+    update_current_gate_progress(
+        state,
+        story,
+        role,
+        "external_role_report_valid",
+        packet_path=packet_path,
+        report_path=report_path,
+        elapsed_seconds=run_elapsed,
+        note="External role report validated successfully.",
+    )
     if args.advance:
         advance_story_from_report(
             state_path=state_path,
@@ -1593,7 +1826,7 @@ def cmd_validate_report(args: argparse.Namespace) -> None:
     warn_if_tmp_artifact(args.report, "report path")
     report = load_report(args.report)
     role = normalize_role(args.owner)
-    errors = validate_report(role, report, args.status)
+    errors = validate_report(role, report, args.status, repo=Path.cwd())
     if errors:
         for error in errors:
             print(f"invalid: {error}")
@@ -1616,9 +1849,16 @@ def report_findings(report: dict[str, Any]) -> list[str]:
         "review_findings",
         "backlog_candidates",
         "selected_story_summary",
+        "user_intent_map",
+        "interaction_flow_steps",
+        "keyboard_mouse_path",
+        "experience_quality_bar",
         "ui_findings",
         "ux_findings",
+        "architecture_exploration",
         "adherence_review",
+        "component_doc_coverage",
+        "docs_generation_summary",
         "self_review_findings",
         "commit_plan",
         "validated_commit_scope",
@@ -1645,6 +1885,14 @@ def advance_story_from_report(
     story.setdefault("reports", []).append({"at": now(), "role": role, "report": report})
     story["status"] = new_status
     story["updated_at"] = now()
+    if role == "Architect Reviewer" and decision == "docs_aligned_with_code":
+        story["architecture_verification"] = {
+            "at": now(),
+            "architecture_verified": report.get("architecture_verified") is True,
+            "verified_against_commit": str(report.get("verified_against_commit", "")).strip(),
+            "architecture_docs": report.get("architecture_docs", []),
+            "component_doc_coverage": report.get("component_doc_coverage", []),
+        }
     handoff = {
         "at": now(),
         "from": role,
@@ -1780,6 +2028,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_role.add_argument("--model")
     run_role.add_argument("--search", action="store_true", help="Allow Codex web search for this role.")
     run_role.add_argument("--stream", action="store_true", help="Stream Codex JSONL events to stdout.")
+    run_role.add_argument(
+        "--status-interval-sec",
+        type=int,
+        default=20,
+        help="Seconds between waiting-status heartbeat logs while external role is running.",
+    )
     run_role.add_argument(
         "--sandbox",
         choices=["auto", "read-only", "workspace-write", "danger-full-access"],
