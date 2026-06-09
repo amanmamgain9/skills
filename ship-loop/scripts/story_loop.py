@@ -994,7 +994,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             f"listed here: {skills}. Validate and report validated_commit_scope from git_context_for_role "
             "using per-commit or commit-batch strategy. On rework, retest prior failing repro steps first. "
             "On fail, provide failure_reason and likely owner. "
-            "Testing failures remain in the same test gate status until resolved. Return strict JSON matching "
+            "Testing failures route to Developer rework; include enough repro evidence for Developer to fix "
+            "without asking the user unless the team is genuinely blocked. Return strict JSON matching "
             "the output_schema."
         )
     if normalized == "UI Tester":
@@ -1004,7 +1005,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UI stories, set gate_applicability "
             "to not_applicable with a short reason and return pass. On rework, retest prior UI failures first "
             "and mark resolved vs unresolved findings. On fail, provide failure_reason and "
-            "likely owner. UI failures remain in ui_testing status until resolved. Return strict JSON matching "
+            "likely owner. UI failures route to Developer rework; include exact visual/focus/interaction evidence. "
+            "Return strict JSON matching "
             "the output_schema."
         )
     if normalized == "UX Tester":
@@ -1014,7 +1016,8 @@ def role_prompt(role: str, story: dict[str, Any], testing_skills: list[str]) -> 
             "validated_commit_scope from git_context_for_role. For non-UX-impact stories, set "
             "gate_applicability to not_applicable with a short reason and return pass. On rework, retest "
             "prior UX failures first and mark resolved vs unresolved findings. On fail, provide "
-            "failure_reason and likely owner. UX failures remain in ux_testing status until resolved. "
+            "failure_reason and likely owner. UX failures route to Developer rework; include exact task and "
+            "expectation evidence. "
             "Return strict JSON matching the output_schema."
         )
     return (
@@ -1489,15 +1492,15 @@ def next_status_from_report(role: str, report: dict[str, Any], current_status: s
             return "ui_testing"
         if report["result"] == "pass":
             return "ui_testing"
-        return "testing"
+        return "needs_dev_rework"
     if normalized == "UI Tester":
         if is_not_applicable(report):
             return "ux_testing"
-        return "ux_testing" if report["result"] == "pass" else "ui_testing"
+        return "ux_testing" if report["result"] == "pass" else "needs_dev_rework"
     if normalized == "UX Tester":
         if is_not_applicable(report):
             return "architecture_docs_alignment"
-        return "architecture_docs_alignment" if report["result"] == "pass" else "ux_testing"
+        return "architecture_docs_alignment" if report["result"] == "pass" else "needs_dev_rework"
     raise SystemExit(f"cannot advance from role: {role}")
 
 

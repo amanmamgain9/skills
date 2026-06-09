@@ -541,8 +541,9 @@ Escalate when:
 
 Fail routing (deterministic):
 
-- if `result=fail`, keep status at `testing` and return `failure_reason` + likely owner
-- do not switch to a separate test-failure status at this gate
+- if `result=fail`, route to `needs_dev_rework` and return `failure_reason` + likely owner
+- Developer must re-enter the loop with the tester evidence, then hand off through the full testing pipeline again
+- escalate to `blocked`/ask user only when the team cannot proceed without missing context, unavailable setup, or a product decision
 
 ### Harness: UI Tester
 
@@ -818,14 +819,14 @@ This map is canonical for manual operation and mirrors `story_loop.py` `next_sta
   - `ask_ceo` -> `blocked`
 - `testing` (Functional Tester gate)
   - `pass` -> `ui_testing`
-  - `fail` -> remain `testing` (report `failure_reason` + likely owner)
+  - `fail` -> `needs_dev_rework` (report `failure_reason` + likely owner)
 - `ui_testing` (UI Tester gate)
   - `pass` -> `ux_testing`
-  - `fail` -> remain `ui_testing` (report `failure_reason` + likely owner)
+  - `fail` -> `needs_dev_rework` (report `failure_reason` + likely owner)
   - `gate_applicability=not_applicable` -> treat as pass -> `ux_testing`
 - `ux_testing` (UX Tester gate)
   - `pass` -> `architecture_docs_alignment`
-  - `fail` -> remain `ux_testing` (report `failure_reason` + likely owner)
+  - `fail` -> `needs_dev_rework` (report `failure_reason` + likely owner)
   - `gate_applicability=not_applicable` -> treat as pass -> `architecture_docs_alignment`
 - `architecture_docs_alignment` (Architect Reviewer post-pass)
   - `docs_aligned_with_code` -> `accepted`
